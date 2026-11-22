@@ -384,7 +384,13 @@ def graph_state(**overrides):
     return state
 
 
-def patch_graph_dependencies(monkeypatch, meaning_calls):
+def graph_chapter_return(missing, count=None):
+    """图测试用的解析器返回值：contents 里带上缺失章节的 chapter_none_ 键。"""
+    contents = {f"chapter_none_{name}": "none" for name in missing}
+    return chapter_return(missing, count=count, contents=contents)
+
+
+def patch_graph_dependencies(monkeypatch, meaning_calls, doc_result):
     async def fake_meaning(doc, ast, sandbox):
         meaning_calls.append(doc)
         return {}
@@ -392,6 +398,10 @@ def patch_graph_dependencies(monkeypatch, meaning_calls):
     async def fake_comment(*args):
         return "测试评语"
 
+    # doc_parsing 节点是图里 word_parsing_return 的唯一来源，测试用固定结果替换。
+    monkeypatch.setattr(
+        agent_service, "doc_parsing", lambda doc_id, code_id: doc_result
+    )
     monkeypatch.setattr(agent_service, "llm_meaning_analysis", fake_meaning)
     monkeypatch.setattr(agent_service, "llm_comment_", fake_comment)
     monkeypatch.setattr(
@@ -405,7 +415,12 @@ def patch_graph_dependencies(monkeypatch, meaning_calls):
 @pytest.mark.asyncio
 async def test_graph_reconsider_recovers_chapter_and_runs_meaning_once(monkeypatch):
     meaning_calls = []
-    patch_graph_dependencies(monkeypatch, meaning_calls)
+    patch_graph_dependencies(
+        monkeypatch,
+        meaning_calls,
+        {"full_text": FULL_TEXT,
+         "word_parsing_return": graph_chapter_return(["功能与设计", "总结"])},
+    )
 
     async def fake_reconsider(full_text, material_doc):
         return {
@@ -418,12 +433,7 @@ async def test_graph_reconsider_recovers_chapter_and_runs_meaning_once(monkeypat
 
     monkeypatch.setattr(agent_service, "llm_chapter_reconsider", fake_reconsider)
 
-    result = await agent_service.graph.ainvoke(
-        graph_state(
-            word_parsing_return=chapter_return(["功能与设计", "总结"]),
-            full_text=FULL_TEXT,
-        )
-    )
+    result = await agent_service.graph.ainvoke(graph_state())
 
     chapter = result["word_parsing_return"][CHAPTER_MISSING]
     assert chapter["count"] == 1
@@ -441,16 +451,16 @@ async def test_graph_reconsider_recovers_chapter_and_runs_meaning_once(monkeypat
 @pytest.mark.asyncio
 async def test_graph_skips_reconsider_when_no_missing_chapter(monkeypatch):
     meaning_calls = []
-    patch_graph_dependencies(monkeypatch, meaning_calls)
+    patch_graph_dependencies(
+        monkeypatch,
+        meaning_calls,
+        {"full_text": FULL_TEXT,
+         "word_parsing_return": graph_chapter_return([], count=0)},
+    )
     reconsider = AsyncMock()
     monkeypatch.setattr(agent_service, "llm_chapter_reconsider", reconsider)
 
-    result = await agent_service.graph.ainvoke(
-        graph_state(
-            word_parsing_return=chapter_return([], count=0),
-            full_text=FULL_TEXT,
-        )
-    )
+    result = await agent_service.graph.ainvoke(graph_state())
 
     reconsider.assert_not_awaited()
     assert result["output"]["score"] == 100
@@ -460,16 +470,16 @@ async def test_graph_skips_reconsider_when_no_missing_chapter(monkeypatch):
 @pytest.mark.asyncio
 async def test_graph_skips_reconsider_without_full_text(monkeypatch):
     meaning_calls = []
-    patch_graph_dependencies(monkeypatch, meaning_calls)
+    patch_graph_dependencies(
+        monkeypatch,
+        meaning_calls,
+        {"full_text": "",
+         "word_parsing_return": graph_chapter_return(["功能与设计", "总结"])},
+    )
     reconsider = AsyncMock()
     monkeypatch.setattr(agent_service, "llm_chapter_reconsider", reconsider)
 
-    result = await agent_service.graph.ainvoke(
-        graph_state(
-            word_parsing_return=chapter_return(["功能与设计", "总结"]),
-            full_text="",
-        )
-    )
+    result = await agent_service.graph.ainvoke(graph_state())
 
     reconsider.assert_not_awaited()
     # count=2 达到 max_hits=2，扣满 10 分。
@@ -480,19 +490,19 @@ async def test_graph_skips_reconsider_without_full_text(monkeypatch):
 @pytest.mark.asyncio
 async def test_graph_reconsider_failure_keeps_score(monkeypatch):
     meaning_calls = []
-    patch_graph_dependencies(monkeypatch, meaning_calls)
+    patch_graph_dependencies(
+        monkeypatch,
+        meaning_calls,
+        {"full_text": FULL_TEXT,
+         "word_parsing_return": graph_chapter_return(["功能与设计", "总结"])},
+    )
 
     async def fake_reconsider(full_text, material_doc):
         return {"reviews": [], "error_message": "模型超时"}
 
     monkeypatch.setattr(agent_service, "llm_chapter_reconsider", fake_reconsider)
 
-    result = await agent_service.graph.ainvoke(
-        graph_state(
-            word_parsing_return=chapter_return(["功能与设计", "总结"]),
-            full_text=FULL_TEXT,
-        )
-    )
+    result = await agent_service.graph.ainvoke(graph_state())
 
     chapter = result["word_parsing_return"][CHAPTER_MISSING]
     assert chapter["count"] == 2

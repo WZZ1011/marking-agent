@@ -252,6 +252,13 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
         return "测试评语"
 
     monkeypatch.setattr(agent_service, "llm_comment_", fake_llm_comment)
+    # 文档解析会自建 SessionLocal / 读真实文件，这里用固定结果隔离外部依赖；
+    # contents 为空时语义分析直接返回 error_message，不会发起网络调用。
+    monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {"full_text": "", "word_parsing_return": {}},
+    )
 
     try:
         with Session(engine) as db:
@@ -564,6 +571,14 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     monkeypatch.setattr(agent_service, "llm_meaning_analysis", fake_meaning)
     monkeypatch.setattr(agent_service, "llm_comment_", fake_comment)
     monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {
+            "full_text": "5 总结\n这是总结",
+            "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        },
+    )
+    monkeypatch.setattr(
         agent_service, "AST_validation", lambda code_id: {"ast_error": {"count": 0}}
     )
     monkeypatch.setattr(
@@ -574,7 +589,7 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     state = {
         "basic": {"id": 1, "doc_id": 1, "code_id": 1, "topic_id": 1},
         "teacher_config": TEACHER_CONFIG,
-        "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
         "meaning_validation_return": {},

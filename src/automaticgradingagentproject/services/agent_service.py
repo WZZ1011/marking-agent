@@ -6,9 +6,12 @@ from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
 from automaticgradingagentproject.core.ast_validation.service import AST_validation
+from automaticgradingagentproject.core.chapter_config import canonical_chapter
 from automaticgradingagentproject.core.chapter_reconsider import (
     apply_chapter_reviews,
 )
+from automaticgradingagentproject.core.doc_parsing import doc_parsing
+from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.graph_start_imformation import (
     get_basic,
     get_teacher_config,
@@ -45,10 +48,50 @@ class State(TypedDict):
 
 
 
-def doc_parsing(state:State):
-    # TODO: 解析 Word 后返回 {"word_parsing_return": {...}, "full_text": "..."}；
-    # chapter_missing 需同时提供 count 和 missing（规范章节名）。
-    pass
+_CHAPTER_NONE_PREFIX = "chapter_none_"
+
+
+def _missing_chapters(word_parsing_return: dict) -> list[str]:
+    """从解析器的 ``contents`` 推导缺失章节（规范章节名，去重且保持顺序）。
+
+    ``doc_parsing`` 会给没定位到或只有标题没有正文的章节补
+    ``chapter_none_<章节名>`` 键；这里只做转写，不改 ``count``/``messages``。
+    """
+    contents = word_parsing_return.get("contents")
+    if not isinstance(contents, dict):
+        return []
+    missing: list[str] = []
+    for key in contents:
+        if not isinstance(key, str) or not key.startswith(_CHAPTER_NONE_PREFIX):
+            continue
+        name = key[len(_CHAPTER_NONE_PREFIX):]
+        canonical = canonical_chapter(name) or name
+        if canonical not in missing:
+            missing.append(canonical)
+    return missing
+
+
+def doc_parsing_(state:State):
+    """文档分支起点：解析 Word 报告，补齐 ``chapter_missing.missing``。"""
+    basic = state.get("basic") or {}
+    result = doc_parsing(basic["doc_id"], basic["code_id"])
+    word = result["word_parsing_return"]
+
+    chapter = word.get(RuleTypeEnum.CHAPTER_MISSING)
+    if not isinstance(chapter, dict):
+        chapter = {"count": 0, "messages": []}
+        word[RuleTypeEnum.CHAPTER_MISSING] = chapter
+
+    # 解析失败（count=0）时 contents 里的 chapter_none_* 是兜底占位，不代表学生
+    # 缺章节；此时给空名单，避免评语列出六章缺失却不扣分。
+    count = chapter.get("count")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        chapter["missing"] = _missing_chapters(word)
+    else:
+        chapter["missing"] = []
+
+    # 并行 superstep 只返回自己更新的 key。
+    return {"word_parsing_return": word, "full_text": result["full_text"]}
 
 
 def route_after_doc_parsing(state:State) -> str:
@@ -134,7 +177,7 @@ async def llm_comment(state:State):
     return {"llm_comment": answer}
 builder=StateGraph(State)
 
-builder.add_node("doc_parsing",doc_parsing)
+builder.add_node("doc_parsing",doc_parsing_)
 builder.add_node("sandbox_running_validation",sandbox_running_validation)
 builder.add_node("ast_validation",ast_validation)
 builder.add_node("llm_reconsider",llm_reconsider)

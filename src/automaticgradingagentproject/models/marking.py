@@ -2,6 +2,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     Index,
     Integer,
     String,
@@ -88,6 +89,11 @@ class LLMComment(Base):
     comment=Column(String,nullable=False)
     # 最近一次一键批阅的失败原因；comment 保持空以便下次重试。
     error_message=Column(Text,nullable=True)
+    # 当前生效分数（AI 或老师修改后）；NULL 表示历史数据/尚未批阅。
+    score=Column(Float,nullable=True)
+    # 最后一次成功 AI 批阅的快照，供老师改完后回退。
+    ai_score=Column(Float,nullable=True)
+    ai_comment=Column(Text,nullable=True)
 
     @property
     def llm_comment(self) -> str:

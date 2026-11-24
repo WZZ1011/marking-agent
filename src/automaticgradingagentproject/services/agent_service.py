@@ -1,10 +1,12 @@
 import logging
+import math
 
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
+from automaticgradingagentproject.core import exception
 from automaticgradingagentproject.core.ast_validation.service import AST_validation
 from automaticgradingagentproject.core.chapter_config import canonical_chapter
 from automaticgradingagentproject.core.chapter_reconsider import (
@@ -24,7 +26,7 @@ from automaticgradingagentproject.core.llm_invoke import (
 from automaticgradingagentproject.core.sandbox.validation_service import (
     sandbox_runing_validation,
 )
-from automaticgradingagentproject.core.score import score_report
+from automaticgradingagentproject.core.score import parse_final_score, score_report
 from automaticgradingagentproject.models.marking import (
     Code,
     Document,
@@ -211,19 +213,20 @@ graph = builder.compile()
 
 
 
-async def marking_batch(db:Session, topic_id:int):
-    basics=get_basic(db,topic_id)
-    if not basics:
-        return {"ok": "批阅完成", "error_count": 0}
+def _basic_from_comment(row: LLMComment) -> dict:
+    """把 LLMComment 转成图启动所需的 basic 字典。"""
+    return {
+        "id": row.id,
+        "student_name": row.student_name,
+        "student_id": row.student_id,
+        "doc_id": row.document_id,
+        "code_id": row.code_id,
+        "topic_id": row.topic_id,
+    }
 
-    # 同一专题共用一份配置；配置不完整时直接抛出，由 API 层转成 400。
-    teacher_config=get_teacher_config(db,topic_id)
 
-    error_count=0
-    results=[]
-    for basic in basics:
-        try:
-            result = await graph.ainvoke({
+def _initial_state(basic: dict, teacher_config: dict) -> dict:
+    return {
         "basic": basic,
         "teacher_config": teacher_config,
         "word_parsing_return": {},
@@ -233,10 +236,72 @@ async def marking_batch(db:Session, topic_id:int):
         "meaning_validation_return": {},
         "output": {},
         "llm_comment": "",
-        })
+    }
+
+
+async def _run_graph(basic: dict, teacher_config: dict):
+    """跑一次图，返回 (评语, 分数)；缺评语或分数视为本次失败。"""
+    result = await graph.ainvoke(_initial_state(basic, teacher_config))
+    comment = result.get("llm_comment")
+    if not isinstance(comment, str) or not comment.strip():
+        raise ValueError("LLM 未返回有效评语")
+    score = (result.get("output") or {}).get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValueError("批阅图未返回有效分数")
+    return comment, score
+
+
+def _failure_message(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"[:2000]
+
+
+def _reset_topic_results(db: Session, topic_id: int) -> None:
+    """把专题内关联作业仍存在的批阅结果回滚为待批。
+
+    AI 快照（ai_comment / ai_score）保留：重批失败时老师仍可回退到上一次
+    成功的 AI 结果；新的成功运行会覆盖快照。
+    """
+    db.execute(
+        update(LLMComment)
+        .where(
+            LLMComment.topic_id == topic_id,
+            LLMComment.document_id.in_(select(Document.id)),
+            LLMComment.code_id.in_(select(Code.id)),
+        )
+        .values(comment="", score=None, error_message=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def marking_batch(db:Session, topic_id:int, force: bool = False):
+    teacher_config = None
+    if force:
+        # 先校验配置：配置有问题时不能把已有结果清空。
+        teacher_config=get_teacher_config(db,topic_id)
+        try:
+            _reset_topic_results(db, topic_id)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    basics=get_basic(db,topic_id)
+    if not basics:
+        return {"ok": "批阅完成", "error_count": 0}
+
+    if teacher_config is None:
+        # 同一专题共用一份配置；配置不完整时直接抛出，由 API 层转成 400。
+        teacher_config=get_teacher_config(db,topic_id)
+
+    error_count=0
+    results=[]
+    for basic in basics:
+        try:
+            comment, score = await _run_graph(basic, teacher_config)
             results.append({
                 "id":basic["id"], #这里的id不从result的basic key取，保证来源的确定性
-                "comment":result["llm_comment"],
+                "comment":comment,
+                "score":score,
                 "error_message":None,
                 })
         except Exception as exc:    #调用graph.ainvoke(),图的任意节点都可能抛异常
@@ -246,7 +311,8 @@ async def marking_batch(db:Session, topic_id:int):
             results.append({
                 "id":basic["id"],
                 "comment":None,
-                "error_message":f"{type(exc).__name__}: {exc}"[:2000],
+                "score":None,
+                "error_message":_failure_message(exc),
                 })
             logger.exception("批阅失败，basic_id=%s",basic["id"])
     try:
@@ -257,10 +323,13 @@ async def marking_batch(db:Session, topic_id:int):
                     result["id"], error_message=result["error_message"]
                 )
             else:
-                # 重试成功时清掉上一次的失败原因
+                # 重试成功时清掉上一次的失败原因，并刷新 AI 快照
                 llm_comment_repo.update(
                     result["id"],
                     comment=result["comment"],
+                    score=result["score"],
+                    ai_comment=result["comment"],
+                    ai_score=result["score"],
                     error_message=None,
                 )
         db.commit()
@@ -268,7 +337,144 @@ async def marking_batch(db:Session, topic_id:int):
         db.rollback()
         raise
     return {"ok": "批阅完成", "error_count": error_count}
-   
+
+
+async def marking_single(db: Session, llm_comment_id: int):
+    """回滚单个学生的批阅结果，并单独跑一次图。"""
+    row = db.get(LLMComment, llm_comment_id)
+    if row is None:
+        raise exception.MarkingResultNotFound(llm_comment_id)
+    if (
+        db.get(Document, row.document_id) is None
+        or db.get(Code, row.code_id) is None
+        or db.get(Topic, row.topic_id) is None
+    ):
+        raise ValueError("关联作业不存在，无法重试")
+
+    # 配置先校验，避免回滚后才发现权重不合法。
+    teacher_config = get_teacher_config(db, row.topic_id)
+    basic = _basic_from_comment(row)
+    repo = LLMCommentDao(db)
+    try:
+        # 先回滚该生结果；跑图失败时停在待批，可再次重试。
+        repo.update(llm_comment_id, comment="", score=None, error_message=None)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    try:
+        comment, score = await _run_graph(basic, teacher_config)
+    except Exception as exc:
+        message = _failure_message(exc)
+        logger.exception("单条重试失败，llm_comment_id=%s", llm_comment_id)
+        try:
+            repo.update(llm_comment_id, error_message=message)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {
+            "id": llm_comment_id,
+            "ok": "批阅失败",
+            "error_count": 1,
+            "score": None,
+            "llm_comment": "",
+            "error_message": message,
+        }
+
+    try:
+        repo.update(
+            llm_comment_id,
+            comment=comment,
+            score=score,
+            ai_comment=comment,
+            ai_score=score,
+            error_message=None,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "id": llm_comment_id,
+        "ok": "批阅完成",
+        "error_count": 0,
+        "score": score,
+        "llm_comment": comment,
+        "error_message": None,
+    }
+
+
+def update_marking_result(db: Session, result_id: int,
+                          score: float | None = None,
+                          comment: str | None = None):
+    """老师直接修改分数/评语；不改 AI 快照。"""
+    row = db.get(LLMComment, result_id)
+    if row is None:
+        raise exception.MarkingResultNotFound(result_id)
+    if score is None and comment is None:
+        raise ValueError("至少提供 score 或 comment")
+
+    fields = {}
+    if score is not None:
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+        ):
+            raise ValueError("分数必须是有限数字")
+        topic = db.get(Topic, row.topic_id)
+        if topic is None:
+            raise ValueError(f"专题 {row.topic_id} 不存在")
+        if score < 0 or score > topic.total_score:
+            raise ValueError(f"分数必须在 0 到 {topic.total_score} 之间")
+        fields["score"] = score
+    if comment is not None:
+        if not isinstance(comment, str) or not comment.strip():
+            raise ValueError("评语不能为空")
+        fields["comment"] = comment
+    if row.comment == "" and "comment" not in fields:
+        raise ValueError("待批记录请同时提供评语，否则重批会覆盖分数")
+
+    repo = LLMCommentDao(db)
+    try:
+        repo.update(result_id, **fields)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return row
+
+
+def restore_ai_result(db: Session, result_id: int):
+    """把评语/分数回退到最近一次成功的 AI 批阅结果。"""
+    row = db.get(LLMComment, result_id)
+    if row is None:
+        raise exception.MarkingResultNotFound(result_id)
+    if not row.ai_comment:
+        raise ValueError("没有可回退的 AI 批阅结果")
+
+    fields = {"comment": row.ai_comment, "error_message": None}
+    if row.ai_score is not None:
+        fields["score"] = row.ai_score
+    else:
+        # 迁移前的历史行没有 ai_score，从 AI 评语里补一次快照分数；
+        # 解析不到时保留老师当前分数，不能用猜测值覆盖。
+        parsed = parse_final_score(row.ai_comment)
+        if parsed is not None:
+            fields["score"] = parsed
+            fields["ai_score"] = parsed
+
+    repo = LLMCommentDao(db)
+    try:
+        repo.update(result_id, **fields)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return row
+
 
 def get_marking_result(db: Session, page: int, size: int,
                        topic_id: int | None = None):

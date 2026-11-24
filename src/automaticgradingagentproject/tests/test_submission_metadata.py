@@ -13,7 +13,12 @@ from automaticgradingagentproject.core.save_upload_file import (
     sanitize_filename,
     save_upload_file,
 )
-from automaticgradingagentproject.models.marking import Code, Document, LLMComment
+from automaticgradingagentproject.models.marking import (
+    Code,
+    Document,
+    LLMComment,
+    Topic,
+)
 from automaticgradingagentproject.models.user import User
 from automaticgradingagentproject.schemas.markingschemas import (
     CodeListResponse,
@@ -26,6 +31,12 @@ def _engine():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     return engine
+
+
+def _write_upload(tmp_path: Path, name: str, data: bytes) -> SavedUpload:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return SavedUpload(path=str(path), file_name=name)
 
 
 # ---------- 文件名清理与落盘 ----------
@@ -85,6 +96,7 @@ def test_upload_document_and_code_persists_file_names(tmp_path):
     try:
         with Session(engine) as db:
             db.add(User(name="张三", user_id="s1"))
+            db.add(Topic(id=1, name="topic1", total_score=100))
             db.commit()
 
             document = SavedUpload(path=str(tmp_path / "a.docx"), file_name="实验报告.docx")
@@ -98,6 +110,7 @@ def test_upload_document_and_code_persists_file_names(tmp_path):
             saved_code = db.get(Code, result["code_id"])
             comment = db.query(LLMComment).one()
 
+            assert result["overwritten"] is False
             assert saved_doc.word_doc == document.path
             assert saved_doc.file_name == "实验报告.docx"
             assert saved_code.source_code == source.path
@@ -106,6 +119,9 @@ def test_upload_document_and_code_persists_file_names(tmp_path):
             assert comment.student_id == "s1"
             assert comment.document_id == saved_doc.id
             assert comment.code_id == saved_code.id
+            assert comment.score is None
+            assert comment.ai_comment is None
+            assert comment.ai_score is None
     finally:
         engine.dispose()
 
@@ -123,6 +139,129 @@ def test_upload_rolls_back_when_user_missing(tmp_path):
             assert db.query(Document).count() == 0
             assert db.query(Code).count() == 0
             assert db.query(LLMComment).count() == 0
+    finally:
+        engine.dispose()
+
+
+def test_upload_overwrites_existing_submission(tmp_path):
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            db.add(User(name="张三", user_id="s1"))
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            old_doc = _write_upload(tmp_path, "old.docx", b"old-doc")
+            old_code = _write_upload(tmp_path, "old.cpp", b"old-code")
+            first = marking_service.upload_document_and_code(
+                old_doc, old_code, "s1", 1, db
+            )
+            assert first["overwritten"] is False
+
+            comment = db.query(LLMComment).one()
+            comment.comment = "旧评语"
+            comment.score = 50
+            comment.ai_comment = "旧AI评语"
+            comment.ai_score = 50
+            comment.error_message = "旧错误"
+            db.commit()
+
+            new_doc = _write_upload(tmp_path, "new.docx", b"new-doc")
+            new_code = _write_upload(tmp_path, "new.cpp", b"new-code")
+            second = marking_service.upload_document_and_code(
+                new_doc, new_code, "s1", 1, db
+            )
+
+            assert second["overwritten"] is True
+            assert second["doc_id"] == first["doc_id"]
+            assert second["code_id"] == first["code_id"]
+            assert db.query(Document).count() == 1
+            assert db.query(Code).count() == 1
+            assert db.query(LLMComment).count() == 1
+
+            db.expire_all()
+            saved_doc = db.get(Document, first["doc_id"])
+            saved_code = db.get(Code, first["code_id"])
+            comment = db.query(LLMComment).one()
+            assert saved_doc.word_doc == new_doc.path
+            assert saved_doc.file_name == "new.docx"
+            assert saved_code.source_code == new_code.path
+            assert saved_code.file_name == "new.cpp"
+            assert comment.comment == ""
+            assert comment.score is None
+            assert comment.ai_comment is None
+            assert comment.ai_score is None
+            assert comment.error_message is None
+
+            assert not Path(old_doc.path).exists()
+            assert not Path(old_code.path).exists()
+            assert Path(new_doc.path).exists()
+            assert Path(new_code.path).exists()
+    finally:
+        engine.dispose()
+
+
+def test_upload_overwrite_repairs_missing_document(tmp_path):
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            db.add(User(name="张三", user_id="s1"))
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            first = marking_service.upload_document_and_code(
+                _write_upload(tmp_path, "old.docx", b"old-doc"),
+                _write_upload(tmp_path, "old.cpp", b"old-code"),
+                "s1", 1, db,
+            )
+            db.delete(db.get(Document, first["doc_id"]))
+            db.commit()
+
+            second = marking_service.upload_document_and_code(
+                _write_upload(tmp_path, "new.docx", b"new-doc"),
+                _write_upload(tmp_path, "new.cpp", b"new-code"),
+                "s1", 1, db,
+            )
+
+            assert second["overwritten"] is True
+            assert db.query(Document).count() == 1
+            assert db.query(LLMComment).count() == 1
+            comment = db.query(LLMComment).one()
+            assert comment.document_id == second["doc_id"]
+    finally:
+        engine.dispose()
+
+
+def test_upload_overwrite_commit_failure_keeps_old_files(tmp_path, monkeypatch):
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            db.add(User(name="张三", user_id="s1"))
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            old_doc = _write_upload(tmp_path, "old.docx", b"old-doc")
+            old_code = _write_upload(tmp_path, "old.cpp", b"old-code")
+            first = marking_service.upload_document_and_code(
+                old_doc, old_code, "s1", 1, db
+            )
+
+            new_doc = _write_upload(tmp_path, "new.docx", b"new-doc")
+            new_code = _write_upload(tmp_path, "new.cpp", b"new-code")
+
+            def _boom():
+                raise RuntimeError("commit failed")
+
+            monkeypatch.setattr(db, "commit", _boom)
+            with pytest.raises(RuntimeError):
+                marking_service.upload_document_and_code(
+                    new_doc, new_code, "s1", 1, db
+                )
+
+            assert Path(old_doc.path).exists()
+            assert Path(old_code.path).exists()
+            db.expire_all()
+            assert db.get(Document, first["doc_id"]).word_doc == old_doc.path
     finally:
         engine.dispose()
 

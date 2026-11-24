@@ -61,6 +61,7 @@ class InsertTopicRuleResponse(BaseModel):
 class UploadResponse(BaseModel):
     doc_id: int
     code_id: int
+    overwritten: bool = Field(False, description="是否覆盖了该生该专题的既有作业")
 
 class DeleteTopicRuleResponse(BaseModel):
     ok:str = Field(..., description="是否被成功删除")
@@ -176,6 +177,9 @@ class MarkingResult(BaseModel):
     code_id: int=Field(...,description="源代码ID")
     topic_id: int=Field(...,description="专题ID")
     llm_comment: str=Field(...,description="LLM评价")
+    score: float | None = Field(None, description="当前生效分数；历史数据可能为空")
+    ai_comment: str | None = Field(None, description="最后一次 AI 批阅的评语快照")
+    ai_score: float | None = Field(None, description="最后一次 AI 批阅的分数快照")
     error_message: str | None = Field(None, description="最近一次批阅失败原因；为空表示没有失败记录")
     model_config = ConfigDict(from_attributes=True)
 class OneClickMarkingResponse(BaseModel):
@@ -184,6 +188,31 @@ class OneClickMarkingResponse(BaseModel):
 
 class OneClickMarkingRequest(BaseModel):
     topic_id: int = Field(..., ge=1, description="要批阅的专题ID")
+    force: bool = Field(
+        False, description="先回滚该专题所有批阅结果，再重新批阅全部学生"
+    )
+
+class MarkingSingleRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    model_config = ConfigDict(extra="forbid")
+
+class MarkingSingleResponse(BaseModel):
+    id: int
+    ok: str = Field(..., description="批阅完成与否")
+    error_count: int = Field(..., description="本次重试失败次数（0 或 1）")
+    score: float | None = Field(None, description="本次批阅分数")
+    llm_comment: str = Field("", description="本次批阅评语")
+    error_message: str | None = Field(None, description="失败原因")
+
+class UpdateMarkingResultRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    score: float | None = Field(None, ge=0, allow_inf_nan=False)
+    comment: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+class RestoreAIResultRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    model_config = ConfigDict(extra="forbid")
 
 class GetMarkingResultsResponse(BaseModel):
     total:int = Field(...,description="总数量")

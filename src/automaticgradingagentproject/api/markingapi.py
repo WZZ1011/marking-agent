@@ -23,15 +23,29 @@ marking_router = APIRouter(prefix="/marking")
 def upload( db: Annotated[Session, Depends(get_db)],
             current_user: Annotated[User, Depends(auth.get_current_user)],document:Annotated[UploadFile,File()],
             source_code: Annotated[UploadFile, File()],
-            topic_id: int = Form(...)):
+            topic_id: int = Form(...),
+            student_id: Annotated[str | None, Form()] = None):
+    # 学生只能传自己；白名单老师可以代传。权限失败时不落盘。
+    try:
+        user_id = marking_service.resolve_upload_target_user(
+            current_user.user_id, student_id, ALLOWED_USER_IDS
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     document_saved = save_upload_file(document)
     source_saved = None
     try:
         source_saved = save_upload_file(source_code)
-        user_id = current_user.user_id
         return marking_service.upload_document_and_code(
             document_saved, source_saved, user_id, topic_id, db
         )
+    except (TopicNotFound, ValueError) as exc:
+        # 录入失败时清理刚落盘的文件，避免留下无主文件
+        for saved in (document_saved, source_saved):
+            if saved is not None:
+                Path(saved.path).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception:
         # 数据库写入失败时清理刚落盘的文件，避免留下无主文件
         for saved in (document_saved, source_saved):

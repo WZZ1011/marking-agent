@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from sqlalchemy import delete, func, select
@@ -19,10 +20,32 @@ from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_ba
 from automaticgradingagentproject.models import marking, user
 from automaticgradingagentproject.repositories import markingdao
 
+logger = logging.getLogger(__name__)
+
+
+def resolve_upload_target_user(current_user_id: str,
+                               requested_student_id: str | None,
+                               allowed_user_ids: set[str]) -> str:
+    """学生只能上传自己的作业；白名单老师可代传指定学号。"""
+    if not requested_student_id or requested_student_id == current_user_id:
+        return current_user_id
+    if current_user_id not in allowed_user_ids:
+        raise PermissionError("无权限为其他学生上传作业")
+    return requested_student_id
+
+
+def _latest_row(db: Session, model, user_id: str, topic_id: int):
+    return db.execute(
+        select(model)
+        .where(model.user_id == user_id, model.topic_id == topic_id)
+        .order_by(model.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
 
 def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
                              user_id: str, topic_id: int, db: Session):
-    """上传word文档和源代码
+    """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
 
     Args:
         document (SavedUpload): word文档的落盘结果（绝对路径 + 原始文件名）
@@ -32,46 +55,137 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
         db (Session): 数据库会话
 
     Returns:
-        doc.id(int) code.id(int): 文档id和源码id
+        {"doc_id": int, "code_id": int, "overwritten": bool}
     """
-    # 姓名只查一次，供 LLMComment 使用
+    # 姓名只查一次，供 LLMComment 使用；用户不存在优先于专题校验。
     stmt = select(user.User.name).where(user.User.user_id == user_id)
     student_name = db.execute(stmt).scalar()
     if student_name is None:
         raise ValueError(f"用户 {user_id} 不存在，无法确定学生姓名")
 
-    doc = marking.Document(
-     word_doc=document.path,
-     file_name=document.file_name,
-     content_hash=_sha256(document.path),
-     user_id=user_id,
-     topic_id=topic_id,
+    if markingdao.TopicDao(db).get(topic_id) is None:
+        raise TopicNotFound(topic_id)
+
+    # 优先复用最新一条关联完整的批阅记录；找不到时再分别找可复用的作业行，
+    # 以便修复“评论行还在但作业行被删”的残缺数据。
+    comment_row = db.execute(
+        select(marking.LLMComment)
+        .where(
+            marking.LLMComment.student_id == user_id,
+            marking.LLMComment.topic_id == topic_id,
+            marking.LLMComment.document_id.in_(select(marking.Document.id)),
+            marking.LLMComment.code_id.in_(select(marking.Code.id)),
+        )
+        .order_by(marking.LLMComment.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if comment_row is None:
+        comment_row = db.execute(
+            select(marking.LLMComment)
+            .where(
+                marking.LLMComment.student_id == user_id,
+                marking.LLMComment.topic_id == topic_id,
             )
-    code = marking.Code(
+            .order_by(marking.LLMComment.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+    doc_row = (
+        db.get(marking.Document, comment_row.document_id)
+        if comment_row is not None else None
+    )
+    code_row = (
+        db.get(marking.Code, comment_row.code_id)
+        if comment_row is not None else None
+    )
+    if doc_row is None:
+        doc_row = _latest_row(db, marking.Document, user_id, topic_id)
+    if code_row is None:
+        code_row = _latest_row(db, marking.Code, user_id, topic_id)
+
+    overwritten = any(
+        row is not None for row in (comment_row, doc_row, code_row)
+    )
+    old_paths: list[str] = []
+
+    # 一次事务：作业行与评论行要么全部落库，要么全部回滚
+    try:
+        if doc_row is None:
+            doc_row = marking.Document(
+                word_doc=document.path,
+                file_name=document.file_name,
+                content_hash=_sha256(document.path),
+                user_id=user_id,
+                topic_id=topic_id,
+            )
+            db.add(doc_row)
+            db.flush()
+        else:
+            old_paths.append(doc_row.word_doc)
+            doc_row.word_doc = document.path
+            doc_row.file_name = document.file_name
+            doc_row.content_hash = _sha256(document.path)
+            doc_row.user_id = user_id
+            doc_row.topic_id = topic_id
+
+        if code_row is None:
+            code_row = marking.Code(
                 source_code=source_code.path,
                 file_name=source_code.file_name,
                 content_hash=_sha256(source_code.path),
                 user_id=user_id,
                 topic_id=topic_id,
             )
+            db.add(code_row)
+            db.flush()
+        else:
+            old_paths.append(code_row.source_code)
+            code_row.source_code = source_code.path
+            code_row.file_name = source_code.file_name
+            code_row.content_hash = _sha256(source_code.path)
+            code_row.user_id = user_id
+            code_row.topic_id = topic_id
 
-    # 一次事务：doc/code/llm_comment 要么全部落库，要么全部回滚
-    try:
-        db.add_all([doc, code])
-        db.flush()  # 拿到 doc.id / code.id
-        db.add(marking.LLMComment(
-            student_name=student_name,
-            student_id=user_id,
-            document_id=doc.id,
-            code_id=code.id,
-            topic_id=topic_id,
-            comment="",
-        ))
+        doc_id, code_id = doc_row.id, code_row.id
+
+        if comment_row is None:
+            db.add(marking.LLMComment(
+                student_name=student_name,
+                student_id=user_id,
+                document_id=doc_id,
+                code_id=code_id,
+                topic_id=topic_id,
+                comment="",
+            ))
+        else:
+            comment_row.student_name = student_name
+            comment_row.student_id = user_id
+            comment_row.document_id = doc_id
+            comment_row.code_id = code_id
+            comment_row.topic_id = topic_id
+            # 重新上交后旧结果全部作废（包括 AI 快照），等待重新批阅。
+            comment_row.comment = ""
+            comment_row.score = None
+            comment_row.ai_comment = None
+            comment_row.ai_score = None
+            comment_row.error_message = None
+
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return {"doc_id":doc.id,"code_id":code.id}
+
+    # 提交成功后才删旧文件，避免回滚后数据指向不存在的路径。
+    new_paths = {document.path, source_code.path}
+    for path in old_paths:
+        if not path or path in new_paths:
+            continue
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("旧作业文件删除失败: %s", path)
+
+    return {"doc_id": doc_id, "code_id": code_id, "overwritten": overwritten}
 
 
 def upload_batch(db: Session, zip_bytes: bytes, topic_id: int) -> dict:

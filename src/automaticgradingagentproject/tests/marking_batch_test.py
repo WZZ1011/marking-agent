@@ -72,7 +72,7 @@ async def test_marking_batch_normal():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
 
     }
@@ -93,10 +93,14 @@ async def test_marking_batch_normal():
         update_calls = {
             call.args[0]: call.kwargs for call in repo.update.call_args_list
         }
-        assert update_calls == {
-            1: {"comment": "1_很好", "error_message": None},
-            2: {"comment": "1_很好", "error_message": None},
+        expected_success = {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
         }
+        assert update_calls == {1: expected_success, 2: expected_success}
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
@@ -133,7 +137,7 @@ async def test_marking_batch_one_error():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
     }
 
@@ -172,7 +176,13 @@ async def test_marking_batch_one_error():
         update_calls = {
             call.args[0]: call.kwargs for call in repo.update.call_args_list
         }
-        assert update_calls[1] == {"comment": "1_很好", "error_message": None}
+        assert update_calls[1] == {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
         assert "comment" not in update_calls[2]
         assert "图节点爆炸了" in update_calls[2]["error_message"]
 
@@ -194,7 +204,7 @@ async def test_marking_batch_retry_clears_error_message():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
     }
 
@@ -226,7 +236,11 @@ async def test_marking_batch_retry_clears_error_message():
         second = await marking_batch(db, 1)
         assert second == {"ok": "批阅完成", "error_count": 0}
         assert repo.update.call_args.kwargs == {
-            "comment": "1_很好", "error_message": None,
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
         }
 
 
@@ -298,6 +312,9 @@ def test_get_marking_result_serializes():
             assert [item.error_message for item in response.items] == [
                 None, "RuntimeError: LLM 超时",
             ]
+            assert [item.score for item in response.items] == [None, None]
+            assert [item.ai_comment for item in response.items] == [None, None]
+            assert [item.ai_score for item in response.items] == [None, None]
 
             assert get_marking_result(db, 1, 20)["total"] == 3
     finally:
@@ -394,7 +411,12 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
             pending = db.get(LLMComment, 1)
             already = db.get(LLMComment, 2)
             assert pending is not None and pending.comment == "测试评语"
+            assert pending.score is not None
+            assert pending.ai_comment == "测试评语"
+            assert pending.ai_score == pending.score
             assert already is not None and already.comment == "已有评语"
+            assert already.ai_comment is None
+            assert already.ai_score is None
     finally:
         engine.dispose()
 

@@ -1,3 +1,7 @@
+import math
+import re
+import unicodedata
+
 from automaticgradingagentproject.core.enums.format_error_enum import DocFormatCheck
 from automaticgradingagentproject.core.enums.meaning_grade_enum import MeaningGradeEnum
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
@@ -24,6 +28,33 @@ _MEANING_GRADES: dict[str, tuple[str, int, str]] = {
     MeaningGradeEnum.B.value: ("B", 1, "逻辑自洽，但与代码/测试反馈存在矛盾"),
     MeaningGradeEnum.C.value: ("C", 2, "章节之间存在逻辑不自洽"),
 }
+
+_FINAL_SCORE_PATTERNS = (
+    re.compile(r"最终得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"总得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"(?:^|[\s，,。；;])得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+)
+
+
+def parse_final_score(comment: str | None) -> float | None:
+    """从 AI 评语中解析「最终得分」。
+
+    只用于迁移前的历史行：这些行有 ai_comment 但没有 ai_score。
+    解析不到时返回 None，调用方应保留当前分数，不能用猜测值覆盖。
+    """
+    if not comment:
+        return None
+
+    text = unicodedata.normalize("NFKC", comment).replace(" ", " ")
+    for pattern in _FINAL_SCORE_PATTERNS:
+        matched = pattern.search(text)
+        if matched is None:
+            continue
+        try:
+            return float(matched.group(1))
+        except ValueError:
+            continue
+    return None
 
 
 def _weight_percent(weight: dict, rule_type: RuleTypeEnum) -> float:
@@ -67,6 +98,17 @@ def _format_points(value: float | int | None) -> str:
     if abs(rounded - round(rounded)) < 1e-9:
         return str(int(round(rounded)))
     return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+_SCORE_EPSILON = 1e-9
+
+
+def _floored_final_score(total_score: int, deduction: float) -> int:
+    """AI 最终得分向下取整，并用 epsilon 吸收浮点累加误差。"""
+    raw = total_score - deduction
+    # 先 clamp 再取整：扣分超过总分得 0，负扣分不会超过满分。
+    clamped = min(float(total_score), max(0.0, raw))
+    return min(total_score, math.floor(clamped + _SCORE_EPSILON))
 
 
 def _get_count(payload: dict) -> int | float:
@@ -196,7 +238,8 @@ def score_report(
 
     ``score_`` 的浮点累加顺序必须保持不变：不同顺序相加可能产生末位差异。
     因此这里复刻原来的四段遍历，只额外记录每次 ``calculation_deduction``
-    调用前后的差值。
+    调用前后的差值。最终得分向下取整（epsilon 吸收浮点误差），扣分合计按
+    ``total_score - final_score`` 反推；逐项明细保留未取整值。
     """
     entries: dict[RuleTypeEnum, dict] = {}
     deduction = 0
@@ -383,7 +426,10 @@ def score_report(
         entry_for(rule)
 
     ordered_entries = [entries[rule] for rule in RuleTypeEnum]
-    final_score = max(0, min(total_score, total_score - deduction))
+    # 逐项扣分保留未取整值（entries[].deducted_points），仅最终得分取整。
+    final_score = _floored_final_score(total_score, deduction)
+    # 报告必须满足 总分 - 扣分合计 = 得分，扣分合计按取整后的得分反推。
+    total_deduction = total_score - final_score
 
     contents = (
         word_parsing_return.get("contents")
@@ -395,8 +441,8 @@ def score_report(
         "total_score": total_score,
         "final_score": final_score,
         "final_score_text": _format_points(final_score),
-        "total_deduction": deduction,
-        "total_deduction_text": _format_points(deduction),
+        "total_deduction": total_deduction,
+        "total_deduction_text": _format_points(total_deduction),
         "chapters": chapters,
         "entries": ordered_entries,
     }

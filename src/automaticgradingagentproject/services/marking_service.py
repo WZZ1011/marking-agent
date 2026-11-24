@@ -14,7 +14,8 @@ from automaticgradingagentproject.core.rule_types import (
     normalize_rule_type,
     validate_rule_weights,
 )
-from automaticgradingagentproject.core.save_upload_file import SavedUpload
+from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
+from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
 from automaticgradingagentproject.models import marking, user
 from automaticgradingagentproject.repositories import markingdao
 
@@ -71,6 +72,144 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
         db.rollback()
         raise
     return {"doc_id":doc.id,"code_id":code.id}
+
+
+def upload_batch(db: Session, zip_bytes: bytes, topic_id: int) -> dict:
+    """批量导入一个专题下的学生作业 zip。
+
+    每个学生独立事务：某个学生失败只回滚该生并清理已落盘文件，不影响其他人。
+    """
+    if markingdao.TopicDao(db).get(topic_id) is None:
+        raise TopicNotFound(topic_id)
+
+    units = parse_batch(zip_bytes)
+    items: list[dict] = []
+    imported = skipped = failed = 0
+
+    for unit in units:
+        if unit.skip_reason:
+            skipped += 1
+            items.append(_batch_item(unit, "skipped", unit.skip_reason))
+            continue
+        try:
+            item = _import_unit(db, unit, topic_id)
+        except Exception as exc:
+            db.rollback()
+            failed += 1
+            items.append(
+                _batch_item(unit, "failed", f"{type(exc).__name__}: {exc}")
+            )
+            continue
+
+        if item["status"] == "failed":
+            failed += 1
+        elif item["status"] == "skipped":
+            skipped += 1
+        else:
+            imported += 1
+        items.append(item)
+
+    return {
+        "total": len(units),
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+        "items": items,
+    }
+
+
+def _import_unit(db: Session, unit: StudentUnit, topic_id: int) -> dict:
+    """导入单个学生；返回 item 字典，失败时抛异常由 upload_batch 统一处理。"""
+    docx = unit.docx
+    if docx is None:
+        return _batch_item(unit, "skipped", "没有可用的 .docx 报告")
+
+    already = db.execute(
+        select(marking.Document.id).where(
+            marking.Document.user_id == unit.student_id,
+            marking.Document.topic_id == topic_id,
+        )
+    ).first()
+    if already is not None:
+        return _batch_item(unit, "skipped", "该生该专题已导入")
+
+    student = db.execute(
+        select(user.User).where(user.User.user_id == unit.student_id)
+    ).scalar_one_or_none()
+
+    if student is None:
+        name_taken = db.execute(
+            select(user.User.id).where(user.User.name == unit.student_name)
+        ).scalar_one_or_none()
+        if name_taken is not None:
+            return _batch_item(
+                unit, "failed",
+                f"姓名“{unit.student_name}”已被其他学号占用",
+            )
+        student = user.User(name=unit.student_name, user_id=unit.student_id)
+        db.add(student)
+        db.flush()
+    elif student.name != unit.student_name:
+        unit.notes.append(f"姓名与库中记录不一致（库中：{student.name}）")
+
+    saved_paths: list[str] = []
+    try:
+        doc_saved = save_bytes(docx.data, docx.original_name)
+        saved_paths.append(doc_saved.path)
+
+        if unit.source is not None:
+            src_saved = save_bytes(unit.source.data, unit.source.original_name)
+        else:
+            # 只交报告的学生：逐生生成空源码占位，保证仍可批阅。
+            stem = Path(docx.original_name).stem
+            src_saved = save_bytes(b"", f"{stem}.cpp")
+        saved_paths.append(src_saved.path)
+
+        document = marking.Document(
+            word_doc=doc_saved.path,
+            file_name=doc_saved.file_name,
+            content_hash=_sha256(doc_saved.path),
+            user_id=unit.student_id,
+            topic_id=topic_id,
+        )
+        code = marking.Code(
+            source_code=src_saved.path,
+            file_name=src_saved.file_name,
+            content_hash=_sha256(src_saved.path),
+            user_id=unit.student_id,
+            topic_id=topic_id,
+        )
+        db.add_all([document, code])
+        db.flush()  # 拿到 doc.id / code.id
+        db.add(marking.LLMComment(
+            student_name=student.name,
+            student_id=unit.student_id,
+            document_id=document.id,
+            code_id=code.id,
+            topic_id=topic_id,
+            comment="",
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in saved_paths:
+            Path(path).unlink(missing_ok=True)
+        raise
+
+    return _batch_item(unit, "imported", None, document.id, code.id)
+
+
+def _batch_item(unit: StudentUnit, status: str, reason: str | None,
+                doc_id: int | None = None, code_id: int | None = None) -> dict:
+    parts = [part for part in (reason, "；".join(unit.notes)) if part]
+    return {
+        "student_id": unit.student_id,
+        "student_name": unit.student_name,
+        "status": status,
+        "reason": "；".join(parts) or None,
+        "doc_id": doc_id,
+        "code_id": code_id,
+    }
 
 
 def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|None=None):

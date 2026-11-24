@@ -90,6 +90,13 @@ async def test_marking_batch_normal():
                          "error_count":0}
         assert g.ainvoke.await_count == 2
         assert repo.update.call_count == 2
+        update_calls = {
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
+        }
+        assert update_calls == {
+            1: {"comment": "1_很好", "error_message": None},
+            2: {"comment": "1_很好", "error_message": None},
+        }
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
@@ -155,18 +162,72 @@ async def test_marking_batch_one_error():
         # Assert
         assert result == {"ok": "批阅完成", "error_count": 1}
         assert g.ainvoke.await_count == 2
-        assert repo.update.call_count == 1
+        assert repo.update.call_count == 2
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
         db.rollback.assert_not_called()
 
-        # 失败条目不写库，保持空评语，便于下次重试
+        # 成功项写评语并清空失败原因；失败项只写原因，comment 保持为空便于重试
         update_calls = {
-            call.args[0]: call.kwargs["comment"]
-            for call in repo.update.call_args_list
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
         }
-        assert update_calls == {1: "1_很好"}
+        assert update_calls[1] == {"comment": "1_很好", "error_message": None}
+        assert "comment" not in update_calls[2]
+        assert "图节点爆炸了" in update_calls[2]["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_marking_batch_retry_clears_error_message():
+    db = MagicMock()
+    basics = [{
+        "id": 1,
+        "student_name": "test_student_name_1",
+        "student_id": "test_student_id_1",
+        "doc_id": 1,
+        "code_id": 1,
+        "topic_id": 1,
+    }]
+    fake_graph_result = {
+        "basic": {"id": 1},
+        "teacher_config": {},
+        "word_parsing_return": {},
+        "ast_validation_return": {},
+        "sandbox_validation_return": {},
+        "output": {},
+        "llm_comment": "1_很好",
+    }
+
+    with patch(
+        "automaticgradingagentproject.services.agent_service.get_basic",
+        return_value=basics,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.get_teacher_config",
+        return_value=TEACHER_CONFIG,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.graph",
+        autospec=True,
+    ) as g, patch(
+        "automaticgradingagentproject.services.agent_service.LLMCommentDao",
+        autospec=True,
+    ) as Dao:
+        # 第一次失败，第二次重试成功
+        g.ainvoke = AsyncMock(
+            side_effect=[RuntimeError("LLM 超时"), fake_graph_result]
+        )
+        repo = Dao.return_value
+
+        first = await marking_batch(db, 1)
+        assert first == {"ok": "批阅完成", "error_count": 1}
+        assert repo.update.call_args.kwargs["error_message"] == "RuntimeError: LLM 超时"
+        assert "comment" not in repo.update.call_args.kwargs
+
+        repo.update.reset_mock()
+        second = await marking_batch(db, 1)
+        assert second == {"ok": "批阅完成", "error_count": 0}
+        assert repo.update.call_args.kwargs == {
+            "comment": "1_很好", "error_message": None,
+        }
 
 
 @pytest.mark.asyncio
@@ -217,7 +278,8 @@ def test_get_marking_result_serializes():
                 ),
                 LLMComment(
                     student_name="学生B", student_id="2", document_id=2,
-                    code_id=2, topic_id=1, comment="评语B",
+                    code_id=2, topic_id=1, comment="",
+                    error_message="RuntimeError: LLM 超时",
                 ),
                 LLMComment(
                     student_name="学生C", student_id="3", document_id=3,
@@ -232,7 +294,10 @@ def test_get_marking_result_serializes():
             assert data["total"] == 2
 
             response = GetMarkingResultsResponse(**data)
-            assert [item.llm_comment for item in response.items] == ["评语A", "评语B"]
+            assert [item.llm_comment for item in response.items] == ["评语A", ""]
+            assert [item.error_message for item in response.items] == [
+                None, "RuntimeError: LLM 超时",
+            ]
 
             assert get_marking_result(db, 1, 20)["total"] == 3
     finally:

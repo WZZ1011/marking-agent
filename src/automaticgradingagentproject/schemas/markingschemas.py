@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
@@ -175,6 +176,7 @@ class MarkingResult(BaseModel):
     code_id: int=Field(...,description="源代码ID")
     topic_id: int=Field(...,description="专题ID")
     llm_comment: str=Field(...,description="LLM评价")
+    error_message: str | None = Field(None, description="最近一次批阅失败原因；为空表示没有失败记录")
     model_config = ConfigDict(from_attributes=True)
 class OneClickMarkingResponse(BaseModel):
     ok:str = Field(...,description="批阅完成与否")
@@ -189,3 +191,20 @@ class GetMarkingResultsResponse(BaseModel):
     size:int = Field(...,description="每页数量")
     items:list[MarkingResult] = Field(default_factory=list,description="批阅结果列表")
     model_config = ConfigDict(from_attributes=True)
+
+
+class UploadBatchItem(BaseModel):
+    student_id: str = Field("", description="学号（无法识别时为空）")
+    student_name: str = Field("", description="学生姓名（无法识别时为空）")
+    status: Literal["imported", "skipped", "failed"] = Field(..., description="导入结果")
+    reason: str | None = Field(None, description="跳过/失败原因或备注")
+    doc_id: int | None = Field(None, description="报告ID")
+    code_id: int | None = Field(None, description="源代码ID")
+
+
+class UploadBatchResponse(BaseModel):
+    total: int = Field(..., description="学生单元总数")
+    imported: int = Field(..., description="成功导入数量")
+    skipped: int = Field(..., description="跳过数量")
+    failed: int = Field(..., description="失败数量")
+    items: list[UploadBatchItem] = Field(default_factory=list, description="逐学生结果")

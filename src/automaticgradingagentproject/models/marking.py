@@ -86,6 +86,8 @@ class LLMComment(Base):
     code_id=Column(Integer,nullable=False)
     topic_id=Column(Integer,nullable=False)
     comment=Column(String,nullable=False)
+    # 最近一次一键批阅的失败原因；comment 保持空以便下次重试。
+    error_message=Column(Text,nullable=True)
 
     @property
     def llm_comment(self) -> str:

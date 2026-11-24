@@ -19,4 +19,4 @@ class RuleDao(BaseRepository[marking.Rule]):
 
 class LLMCommentDao(BaseRepository[marking.LLMComment]):
     model=marking.LLMComment
-    updatable_fields = {"comment"}
+    updatable_fields = {"comment", "error_message"}

@@ -236,16 +236,33 @@ async def marking_batch(db:Session, topic_id:int):
         })
             results.append({
                 "id":basic["id"], #这里的id不从result的basic key取，保证来源的确定性
-                "llm_comment":result["llm_comment"]
+                "comment":result["llm_comment"],
+                "error_message":None,
                 })
-        except Exception:    #调用graph.ainvoke(),图的任意节点都可能抛异常
-            # 不写兜底文案，保持 comment 为空，下次点击可以重试。
+        except Exception as exc:    #调用graph.ainvoke(),图的任意节点都可能抛异常
+            # 不写兜底评语，保持 comment 为空，下次点击可以重试；
+            # 失败原因写入独立字段，不能污染 comment 的待批语义。
             error_count=error_count+1
+            results.append({
+                "id":basic["id"],
+                "comment":None,
+                "error_message":f"{type(exc).__name__}: {exc}"[:2000],
+                })
             logger.exception("批阅失败，basic_id=%s",basic["id"])
     try:
         llm_comment_repo = LLMCommentDao(db)
         for result in results:
-            llm_comment_repo.update(result["id"], comment=result["llm_comment"])
+            if result["comment"] is None:
+                llm_comment_repo.update(
+                    result["id"], error_message=result["error_message"]
+                )
+            else:
+                # 重试成功时清掉上一次的失败原因
+                llm_comment_repo.update(
+                    result["id"],
+                    comment=result["comment"],
+                    error_message=None,
+                )
         db.commit()
     except Exception:
         db.rollback()

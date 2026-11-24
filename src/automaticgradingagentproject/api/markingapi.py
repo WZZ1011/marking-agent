@@ -7,8 +7,10 @@ from sqlalchemy.orm import Session
 
 from automaticgradingagentproject.core import auth
 from automaticgradingagentproject.core.database import Base, engine, get_db
+from automaticgradingagentproject.core.exception import TopicNotFound
 from automaticgradingagentproject.core.rule_types import rule_type_items
 from automaticgradingagentproject.core.save_upload_file import save_upload_file
+from automaticgradingagentproject.core.zip_importer import MAX_UPLOAD_BYTES
 from automaticgradingagentproject.models.user import User
 from automaticgradingagentproject.schemas import markingschemas
 from automaticgradingagentproject.services import marking_service
@@ -36,6 +38,26 @@ def upload( db: Annotated[Session, Depends(get_db)],
             if saved is not None:
                 Path(saved.path).unlink(missing_ok=True)
         raise
+
+
+@marking_router.post("/upload_batch", response_model=markingschemas.UploadBatchResponse)
+def upload_batch(db: Annotated[Session, Depends(get_db)],
+                 current_user: Annotated[User, Depends(auth.get_current_user)],
+                 file: Annotated[UploadFile, File()],
+                 topic_id: int = Form(...)):
+    """老师一次导入一个专题下所有学生的作业 zip。"""
+    if current_user.user_id not in ALLOWED_USER_IDS:
+        raise HTTPException(status_code=403, detail="无权限")
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="zip 文件过大")
+    try:
+        return marking_service.upload_batch(db, data, topic_id)
+    except TopicNotFound as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        # 损坏/非法 zip（ZipImportError 是 ValueError 子类）
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @marking_router.post("/insert_topic",response_model=markingschemas.InsertTopicResponse)

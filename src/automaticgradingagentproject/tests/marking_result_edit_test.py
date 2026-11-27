@@ -14,6 +14,8 @@ from automaticgradingagentproject.models.marking import (
     Rule,
     Topic,
 )
+from automaticgradingagentproject.models.student import Student
+from automaticgradingagentproject.models.teacher import Teacher
 from automaticgradingagentproject.services import agent_service, marking_service
 
 WEIGHTS = {
@@ -45,11 +47,11 @@ def _add_submission(db: Session, topic_id: int, idx: int,
                     student_id: str = "s1", **comment_fields) -> LLMComment:
     db.add(Document(
         id=idx, word_doc=f"doc{idx}.docx", content_hash=f"doc-hash-{idx}",
-        user_id=student_id, topic_id=topic_id,
+        student_id=student_id, topic_id=topic_id,
     ))
     db.add(Code(
         id=idx, source_code=f"code{idx}.cpp", content_hash=f"code-hash-{idx}",
-        user_id=student_id, topic_id=topic_id,
+        student_id=student_id, topic_id=topic_id,
     ))
     comment = LLMComment(
         id=idx, student_name=f"学生{idx}", student_id=student_id,
@@ -421,12 +423,39 @@ def test_parse_final_score_variants():
     assert parse_final_score(None) is None
 
 
-# ---------- 上传目标用户解析 ----------
+# ---------- 学生档案 upsert ----------
 
-def test_resolve_upload_target_user():
-    allowed = {"1", "2", "3"}
-    assert marking_service.resolve_upload_target_user("s1", None, allowed) == "s1"
-    assert marking_service.resolve_upload_target_user("s1", "s1", allowed) == "s1"
-    assert marking_service.resolve_upload_target_user("1", "s1", allowed) == "s1"
-    with pytest.raises(PermissionError):
-        marking_service.resolve_upload_target_user("s1", "s2", allowed)
+def test_get_or_create_student_creates_reuses_claims_and_rejects():
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            owner = Teacher(name="owner", password_hash="h")
+            other = Teacher(name="other", password_hash="h")
+            db.add_all([owner, other])
+            db.flush()
+
+            created = marking_service._get_or_create_student(
+                db, owner.id, "2504310101", "张三"
+            )
+            assert created.name == "张三"
+            assert created.teacher_id == owner.id
+
+            reused = marking_service._get_or_create_student(
+                db, owner.id, "2504310101", "改名"
+            )
+            assert reused.id == created.id
+            assert reused.name == "张三"
+
+            db.add(Student(student_id="2504310102", name="李四"))
+            db.flush()
+            claimed = marking_service._get_or_create_student(
+                db, owner.id, "2504310102", "李四"
+            )
+            assert claimed.teacher_id == owner.id
+
+            with pytest.raises(PermissionError):
+                marking_service._get_or_create_student(
+                    db, other.id, "2504310101", "张三"
+                )
+    finally:
+        engine.dispose()

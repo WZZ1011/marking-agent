@@ -274,14 +274,14 @@ def test_get_marking_result_serializes():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
@@ -374,14 +374,14 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
                 id=1,
                 word_doc="batch-integration.docx",
                 content_hash="batch-integration-doc",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(Code(
                 id=1,
                 source_code=str(fixture),
                 content_hash="batch-integration",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(LLMComment(
@@ -433,14 +433,14 @@ def test_get_basic_filters_pending_and_topic():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])

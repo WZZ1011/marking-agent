@@ -166,9 +166,9 @@ class _ResolvedInputs:
     doc_path: str
     doc_file_name: str
     code_path: str
-    doc_user_id: str
+    doc_student_id: str
     doc_topic_id: int
-    code_user_id: str
+    code_student_id: str
     code_topic_id: int
 
 
@@ -1264,9 +1264,9 @@ _FILENAME_RE = re.compile(
 def _check_filename(file_name: str) -> list[str]:
     """校验报告文件名：``8–12 位学号-姓名-专题X…docx``。
 
-    ``file_name`` 是数据库里保存的上传原名；只校验命名格式，不比较上传账号
-    （``user_id`` 不是学号）。历史记录（``file_name`` 为 NULL）没有原名可查，
-    按“无法校验”返回 ``[]``，不制造假错误。
+    ``file_name`` 是数据库里保存的上传原名；只校验命名格式，不比较上传账号。
+    历史记录（``file_name`` 为 NULL）没有原名可查，按“无法校验”返回 ``[]``，
+    不制造假错误。
     """
     name = file_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not name:
@@ -1328,9 +1328,9 @@ def _resolve_paths(doc_id: int, code_id: int) -> _ResolvedInputs:
             doc_path=str(document.word_doc),
             doc_file_name=str(document.file_name or ""),
             code_path=str(code.source_code),
-            doc_user_id=str(document.user_id),
+            doc_student_id=str(document.student_id),
             doc_topic_id=int(document.topic_id),
-            code_user_id=str(code.user_id),
+            code_student_id=str(code.student_id),
             code_topic_id=int(code.topic_id),
         )
     finally:
@@ -1396,8 +1396,8 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
       学生问题 → 对应规则项的 ``count``。
     - 加载失败时 ``contents`` 只剩六个 ``chapter_none_*``、``full_text`` 为 ``""``、
       各规则项 count 为 0、``document_no_result.count=1``。
-    - ``doc.user_id`` / ``topic_id`` 与 ``code`` 不一致：``document_no_result`` 记一条；
-      消息不回显 ``user_id``（本系统里它就是登录密码）。``contents`` 仍返回，
+    - ``doc.student_id`` / ``topic_id`` 与 ``code`` 不一致：``document_no_result`` 记一条；
+      ``contents`` 仍返回，
       跳过一致性比对（``checked`` 为 False），但文档自身的哨兵问题（未找到标记、
       片段为空等）照常记进 ``report_code_match``。
     - ``report_code_match.checked`` 只有真正与源码比对过才是 True；配对失败、源码读不到、
@@ -1449,13 +1449,13 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
 
     pairable = True
     if (
-        resolved.doc_user_id != resolved.code_user_id
+        resolved.doc_student_id != resolved.code_student_id
         or resolved.doc_topic_id != resolved.code_topic_id
     ):
         pairable = False
         no_result["count"] += 1
         no_result["messages"].append(
-            "文档与源码不匹配：上传账号或专题不一致"
+            "文档与源码不匹配：学号或专题不一致"
             f"（文档 topic_id={resolved.doc_topic_id}，"
             f"源码 topic_id={resolved.code_topic_id}）"
         )

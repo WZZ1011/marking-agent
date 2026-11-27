@@ -28,11 +28,11 @@ class Document(Base):
     word_doc = Column(Text,nullable=False)
     file_name = Column(String(255), nullable=True)  # 上传时的原始文件名；历史行为 NULL
     content_hash = Column(String(64), unique=True, nullable=False)  # 去重靠 hash
-    user_id = Column(String, index=True,nullable=False)
+    student_id = Column(String, index=True,nullable=False)
     topic_id = Column(Integer,index=True,nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     __table_args__ = (
-        Index('idx_document_user_topic', 'user_id', 'topic_id'),
+        Index('idx_document_student_topic', 'student_id', 'topic_id'),
     )
 
 class Code(Base):
@@ -42,11 +42,11 @@ class Code(Base):
     source_code = Column(Text,nullable=False)
     file_name = Column(String(255), nullable=True)  # 上传时的原始文件名；历史行为 NULL
     content_hash = Column(String(64), unique=True, nullable=False)  # 去重靠 hash
-    user_id = Column(String, index=True, nullable=False)
+    student_id = Column(String, index=True, nullable=False)
     topic_id =Column(Integer,index=True,nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     __table_args__ = (
-        Index('idx_code_user_topic', 'user_id', 'topic_id'),
+        Index('idx_code_student_topic', 'student_id', 'topic_id'),
     )
 
 class Topic(Base):

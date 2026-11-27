@@ -17,105 +17,133 @@ from automaticgradingagentproject.core.rule_types import (
 )
 from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
 from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
-from automaticgradingagentproject.models import marking, user
+from automaticgradingagentproject.models import marking
+from automaticgradingagentproject.models.student import Student
 from automaticgradingagentproject.repositories import markingdao
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_upload_target_user(current_user_id: str,
-                               requested_student_id: str | None,
-                               allowed_user_ids: set[str]) -> str:
-    """学生只能上传自己的作业；白名单老师可代传指定学号。"""
-    if not requested_student_id or requested_student_id == current_user_id:
-        return current_user_id
-    if current_user_id not in allowed_user_ids:
-        raise PermissionError("无权限为其他学生上传作业")
-    return requested_student_id
+def _get_or_create_student(db: Session, teacher_id: int, student_id: str,
+                           student_name: str) -> Student:
+    """按学号查学生档案；不存在则挂到当前老师名下。
+
+    学号全局唯一。已被其他老师建档时拒绝，避免静默抢占；
+    teacher_id 为空（迁移遗留）时由当前老师认领。
+    姓名不一致时保留库中姓名，不静默改档。
+    """
+    student_id = (student_id or "").strip()
+    student_name = (student_name or "").strip()
+    if not student_id or not student_name:
+        raise ValueError("学号和姓名不能为空")
+
+    student = db.execute(
+        select(Student).where(Student.student_id == student_id)
+    ).scalar_one_or_none()
+    if student is None:
+        student = Student(
+            student_id=student_id,
+            name=student_name,
+            teacher_id=teacher_id,
+        )
+        db.add(student)
+        db.flush()
+        return student
+
+    if student.teacher_id is not None and student.teacher_id != teacher_id:
+        raise PermissionError(f"学号 {student_id} 已由其他老师建档")
+    if student.teacher_id is None:
+        student.teacher_id = teacher_id
+    return student
 
 
-def _latest_row(db: Session, model, user_id: str, topic_id: int):
+def _latest_row(db: Session, model, student_id: str, topic_id: int):
     return db.execute(
         select(model)
-        .where(model.user_id == user_id, model.topic_id == topic_id)
+        .where(model.student_id == student_id, model.topic_id == topic_id)
         .order_by(model.id.desc())
         .limit(1)
     ).scalar_one_or_none()
 
 
 def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
-                             user_id: str, topic_id: int, db: Session):
+                             teacher_id: int, student_id: str,
+                             student_name: str, topic_id: int, db: Session):
     """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
 
     Args:
         document (SavedUpload): word文档的落盘结果（绝对路径 + 原始文件名）
         source_code (SavedUpload): 源代码的落盘结果（绝对路径 + 原始文件名）
-        user_id (str): 使用者id/学号
+        teacher_id (int): 当前老师，用于学生档案归属
+        student_id (str): 学号
+        student_name (str): 学生姓名（仅建档时使用）
         topic_id (int): 对应的专题
         db (Session): 数据库会话
 
     Returns:
         {"doc_id": int, "code_id": int, "overwritten": bool}
     """
-    # 姓名只查一次，供 LLMComment 使用；用户不存在优先于专题校验。
-    stmt = select(user.User.name).where(user.User.user_id == user_id)
-    student_name = db.execute(stmt).scalar()
-    if student_name is None:
-        raise ValueError(f"用户 {user_id} 不存在，无法确定学生姓名")
-
     if markingdao.TopicDao(db).get(topic_id) is None:
         raise TopicNotFound(topic_id)
 
-    # 优先复用最新一条关联完整的批阅记录；找不到时再分别找可复用的作业行，
-    # 以便修复“评论行还在但作业行被删”的残缺数据。
-    comment_row = db.execute(
-        select(marking.LLMComment)
-        .where(
-            marking.LLMComment.student_id == user_id,
-            marking.LLMComment.topic_id == topic_id,
-            marking.LLMComment.document_id.in_(select(marking.Document.id)),
-            marking.LLMComment.code_id.in_(select(marking.Code.id)),
+    overwritten = False
+    old_paths: list[str] = []
+
+    # 一次事务：学生档案、作业行与评论行要么全部落库，要么全部回滚
+    try:
+        student = _get_or_create_student(
+            db, teacher_id, student_id, student_name
         )
-        .order_by(marking.LLMComment.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
-    if comment_row is None:
+        canonical_id = student.student_id
+        canonical_name = student.name
+
+        # 优先复用最新一条关联完整的批阅记录；找不到时再分别找可复用的作业行，
+        # 以便修复“评论行还在但作业行被删”的残缺数据。
         comment_row = db.execute(
             select(marking.LLMComment)
             .where(
-                marking.LLMComment.student_id == user_id,
+                marking.LLMComment.student_id == canonical_id,
                 marking.LLMComment.topic_id == topic_id,
+                marking.LLMComment.document_id.in_(select(marking.Document.id)),
+                marking.LLMComment.code_id.in_(select(marking.Code.id)),
             )
             .order_by(marking.LLMComment.id.desc())
             .limit(1)
         ).scalar_one_or_none()
+        if comment_row is None:
+            comment_row = db.execute(
+                select(marking.LLMComment)
+                .where(
+                    marking.LLMComment.student_id == canonical_id,
+                    marking.LLMComment.topic_id == topic_id,
+                )
+                .order_by(marking.LLMComment.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
 
-    doc_row = (
-        db.get(marking.Document, comment_row.document_id)
-        if comment_row is not None else None
-    )
-    code_row = (
-        db.get(marking.Code, comment_row.code_id)
-        if comment_row is not None else None
-    )
-    if doc_row is None:
-        doc_row = _latest_row(db, marking.Document, user_id, topic_id)
-    if code_row is None:
-        code_row = _latest_row(db, marking.Code, user_id, topic_id)
+        doc_row = (
+            db.get(marking.Document, comment_row.document_id)
+            if comment_row is not None else None
+        )
+        code_row = (
+            db.get(marking.Code, comment_row.code_id)
+            if comment_row is not None else None
+        )
+        if doc_row is None:
+            doc_row = _latest_row(db, marking.Document, canonical_id, topic_id)
+        if code_row is None:
+            code_row = _latest_row(db, marking.Code, canonical_id, topic_id)
 
-    overwritten = any(
-        row is not None for row in (comment_row, doc_row, code_row)
-    )
-    old_paths: list[str] = []
+        overwritten = any(
+            row is not None for row in (comment_row, doc_row, code_row)
+        )
 
-    # 一次事务：作业行与评论行要么全部落库，要么全部回滚
-    try:
         if doc_row is None:
             doc_row = marking.Document(
                 word_doc=document.path,
                 file_name=document.file_name,
                 content_hash=_sha256(document.path),
-                user_id=user_id,
+                student_id=canonical_id,
                 topic_id=topic_id,
             )
             db.add(doc_row)
@@ -125,7 +153,7 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
             doc_row.word_doc = document.path
             doc_row.file_name = document.file_name
             doc_row.content_hash = _sha256(document.path)
-            doc_row.user_id = user_id
+            doc_row.student_id = canonical_id
             doc_row.topic_id = topic_id
 
         if code_row is None:
@@ -133,7 +161,7 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
                 source_code=source_code.path,
                 file_name=source_code.file_name,
                 content_hash=_sha256(source_code.path),
-                user_id=user_id,
+                student_id=canonical_id,
                 topic_id=topic_id,
             )
             db.add(code_row)
@@ -143,23 +171,23 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
             code_row.source_code = source_code.path
             code_row.file_name = source_code.file_name
             code_row.content_hash = _sha256(source_code.path)
-            code_row.user_id = user_id
+            code_row.student_id = canonical_id
             code_row.topic_id = topic_id
 
         doc_id, code_id = doc_row.id, code_row.id
 
         if comment_row is None:
             db.add(marking.LLMComment(
-                student_name=student_name,
-                student_id=user_id,
+                student_name=canonical_name,
+                student_id=canonical_id,
                 document_id=doc_id,
                 code_id=code_id,
                 topic_id=topic_id,
                 comment="",
             ))
         else:
-            comment_row.student_name = student_name
-            comment_row.student_id = user_id
+            comment_row.student_name = canonical_name
+            comment_row.student_id = canonical_id
             comment_row.document_id = doc_id
             comment_row.code_id = code_id
             comment_row.topic_id = topic_id
@@ -188,10 +216,12 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
     return {"doc_id": doc_id, "code_id": code_id, "overwritten": overwritten}
 
 
-def upload_batch(db: Session, zip_bytes: bytes, topic_id: int) -> dict:
+def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
+                 teacher_id: int) -> dict:
     """批量导入一个专题下的学生作业 zip。
 
     每个学生独立事务：某个学生失败只回滚该生并清理已落盘文件，不影响其他人。
+    学生档案归属当前老师；已被其他老师建档的学号该生失败。
     """
     if markingdao.TopicDao(db).get(topic_id) is None:
         raise TopicNotFound(topic_id)
@@ -206,7 +236,7 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int) -> dict:
             items.append(_batch_item(unit, "skipped", unit.skip_reason))
             continue
         try:
-            item = _import_unit(db, unit, topic_id)
+            item = _import_unit(db, unit, topic_id, teacher_id)
         except Exception as exc:
             db.rollback()
             failed += 1
@@ -232,42 +262,35 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int) -> dict:
     }
 
 
-def _import_unit(db: Session, unit: StudentUnit, topic_id: int) -> dict:
+def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
+                 teacher_id: int) -> dict:
     """导入单个学生；返回 item 字典，失败时抛异常由 upload_batch 统一处理。"""
     docx = unit.docx
     if docx is None:
         return _batch_item(unit, "skipped", "没有可用的 .docx 报告")
 
-    already = db.execute(
-        select(marking.Document.id).where(
-            marking.Document.user_id == unit.student_id,
-            marking.Document.topic_id == topic_id,
-        )
-    ).first()
-    if already is not None:
-        return _batch_item(unit, "skipped", "该生该专题已导入")
-
-    student = db.execute(
-        select(user.User).where(user.User.user_id == unit.student_id)
-    ).scalar_one_or_none()
-
-    if student is None:
-        name_taken = db.execute(
-            select(user.User.id).where(user.User.name == unit.student_name)
-        ).scalar_one_or_none()
-        if name_taken is not None:
-            return _batch_item(
-                unit, "failed",
-                f"姓名“{unit.student_name}”已被其他学号占用",
-            )
-        student = user.User(name=unit.student_name, user_id=unit.student_id)
-        db.add(student)
-        db.flush()
-    elif student.name != unit.student_name:
-        unit.notes.append(f"姓名与库中记录不一致（库中：{student.name}）")
-
     saved_paths: list[str] = []
     try:
+        # 先做归属校验：即使是“已导入”的跳过分支，也不能让其他老师
+        # 绕过“学号已被其他老师建档”的检查。
+        student = _get_or_create_student(
+            db, teacher_id, unit.student_id, unit.student_name
+        )
+
+        already = db.execute(
+            select(marking.Document.id).where(
+                marking.Document.student_id == unit.student_id,
+                marking.Document.topic_id == topic_id,
+            )
+        ).first()
+        if already is not None:
+            # 持久化可能的认领/补档，避免把未提交的学生留在会话里。
+            db.commit()
+            return _batch_item(unit, "skipped", "该生该专题已导入")
+
+        if student.name != unit.student_name.strip():
+            unit.notes.append(f"姓名与库中记录不一致（库中：{student.name}）")
+
         doc_saved = save_bytes(docx.data, docx.original_name)
         saved_paths.append(doc_saved.path)
 
@@ -283,21 +306,21 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int) -> dict:
             word_doc=doc_saved.path,
             file_name=doc_saved.file_name,
             content_hash=_sha256(doc_saved.path),
-            user_id=unit.student_id,
+            student_id=student.student_id,
             topic_id=topic_id,
         )
         code = marking.Code(
             source_code=src_saved.path,
             file_name=src_saved.file_name,
             content_hash=_sha256(src_saved.path),
-            user_id=unit.student_id,
+            student_id=student.student_id,
             topic_id=topic_id,
         )
         db.add_all([document, code])
         db.flush()  # 拿到 doc.id / code.id
         db.add(marking.LLMComment(
             student_name=student.name,
-            student_id=unit.student_id,
+            student_id=student.student_id,
             document_id=document.id,
             code_id=code.id,
             topic_id=topic_id,
@@ -552,12 +575,14 @@ def get_topics(db:Session,page: int = 1, size: int = 20):
          "items":topics
     }
 
-def _student_names(db: Session, user_ids: set[str]) -> dict[str, str]:
-    """按 user_id 批量查姓名；列表分页只需要一次查询。"""
-    if not user_ids:
+def _student_names(db: Session, student_ids: set[str]) -> dict[str, str]:
+    """按学号批量查姓名；列表分页只需要一次查询。"""
+    if not student_ids:
         return {}
     rows = db.execute(
-        select(user.User.user_id, user.User.name).where(user.User.user_id.in_(user_ids))
+        select(Student.student_id, Student.name).where(
+            Student.student_id.in_(student_ids)
+        )
     ).all()
     return dict(rows)
 
@@ -566,13 +591,13 @@ def get_page_doc(db:Session,page:int = 1,size:int =20):
      doc_repo = markingdao.DocumentDao(db)
      total = doc_repo.count()
      docs = doc_repo.list_all(page,size,order_by=marking.Document.id.desc())
-     names = _student_names(db, {d.user_id for d in docs})
+     names = _student_names(db, {d.student_id for d in docs})
      items = [{
           "id": d.id,
           # 历史行没有原始文件名，回退为磁盘 basename
           "file_name": d.file_name or Path(d.word_doc).name,
-          "user_id": d.user_id,
-          "student_name": names.get(d.user_id),
+          "student_id": d.student_id,
+          "student_name": names.get(d.student_id),
           "topic_id": d.topic_id,
           "created_at": d.created_at,
      } for d in docs]
@@ -586,12 +611,12 @@ def get_page_code(db:Session,page:int = 1,size:int =20):
      code_repo = markingdao.CodeDao(db)
      total = code_repo.count()
      codes = code_repo.list_all(page,size,order_by=marking.Code.id.desc())
-     names = _student_names(db, {c.user_id for c in codes})
+     names = _student_names(db, {c.student_id for c in codes})
      items = [{
           "id": c.id,
           "file_name": c.file_name or Path(c.source_code).name,
-          "user_id": c.user_id,
-          "student_name": names.get(c.user_id),
+          "student_id": c.student_id,
+          "student_name": names.get(c.student_id),
           "topic_id": c.topic_id,
           "created_at": c.created_at,
      } for c in codes]

@@ -118,8 +118,8 @@ class DeleteTopicResponse(BaseModel):
 class GetDocResponse(BaseModel):
     id:int
     file_name: str | None = Field(None, description="上传时的原始文件名")
-    user_id:str
-    student_name: str | None = Field(None, description="上传者姓名（按学号查 User）")
+    student_id:str
+    student_name: str | None = Field(None, description="学生姓名（按学号查 Student）")
     topic_id:int
     created_at: datetime | None = None
 
@@ -133,8 +133,8 @@ class GetDocResponse(BaseModel):
 class GetCodeResponse(BaseModel):
      id:int
      file_name: str | None = Field(None, description="上传时的原始文件名")
-     user_id:str
-     student_name: str | None = Field(None, description="上传者姓名（按学号查 User）")
+     student_id:str
+     student_name: str | None = Field(None, description="学生姓名（按学号查 Student）")
      topic_id:int
      created_at: datetime | None = None
 

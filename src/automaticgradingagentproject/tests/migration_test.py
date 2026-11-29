@@ -2,6 +2,7 @@ import sqlite3
 from pathlib import Path
 
 import bcrypt
+import pytest
 from alembic import command
 from alembic.config import Config
 
@@ -99,6 +100,31 @@ def test_migration_splits_user_and_preserves_data(tmp_path):
         "select student_id from document where id=2"
     ).fetchone()[0] == "ghost"
     assert con.execute("select count(*) from llm_comment").fetchone()[0] == 1
+
+    assert "import_issue" in tables
+    assert "source" in _columns(con, "student")
+    assert all(
+        row[0] == "manual"
+        for row in con.execute("select source from student")
+    )
+    indexes = {
+        row[1] for row in con.execute("pragma index_list('import_issue')")
+    }
+    assert "uq_issue" in indexes
+    con.execute(
+        "insert into import_issue "
+        "(teacher_id, topic_id, category, reason, source_name, dedupe_key, message) "
+        "values (?, 1, 'A', 'missing_report', 'x.zip', '2504310001', 'msg')",
+        (teacher_id,),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute(
+            "insert into import_issue "
+            "(teacher_id, topic_id, category, reason, source_name, dedupe_key, message) "
+            "values (?, 1, 'A', 'missing_report', 'x.zip', '2504310001', 'msg')",
+            (teacher_id,),
+        )
+    con.rollback()
     con.close()
 
     command.downgrade(cfg, OLD_REV)
@@ -108,6 +134,7 @@ def test_migration_splits_user_and_preserves_data(tmp_path):
     assert "user" in tables
     assert "teacher" not in tables
     assert "student" not in tables
+    assert "import_issue" not in tables
 
     # downgrade 是 best-effort：admin 的 user_id 是哈希，学生按原学号恢复。
     users = con.execute("select name, user_id from user order by name").fetchall()
@@ -116,4 +143,23 @@ def test_migration_splits_user_and_preserves_data(tmp_path):
     assert ("李四", "2504310002") in users
     assert "user_id" in _columns(con, "document")
     assert "student_id" not in _columns(con, "document")
+    con.close()
+
+
+def test_import_issue_migration_downgrade(tmp_path):
+    db_path = tmp_path / "downgrade.db"
+    cfg = _config(db_path)
+
+    command.upgrade(cfg, "head")
+
+    con = sqlite3.connect(db_path)
+    assert "import_issue" in _tables(con)
+    assert "source" in _columns(con, "student")
+    con.close()
+
+    command.downgrade(cfg, "d7c1a4b9e2f3")
+
+    con = sqlite3.connect(db_path)
+    assert "import_issue" not in _tables(con)
+    assert "source" not in _columns(con, "student")
     con.close()

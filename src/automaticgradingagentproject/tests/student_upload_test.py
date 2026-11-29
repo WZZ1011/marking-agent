@@ -88,6 +88,44 @@ def test_upload_creates_student_owned_by_teacher(tmp_path):
         engine.dispose()
 
 
+def test_upload_creates_manual_source_student(tmp_path):
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            teacher = _teacher(db)
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            _upload(db, tmp_path, teacher, "2504310101", "郑智怀")
+
+            assert db.query(Student).one().source == "manual"
+    finally:
+        engine.dispose()
+
+
+def test_upload_does_not_overwrite_batch_student_name(tmp_path):
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            teacher = _teacher(db)
+            db.add(Student(
+                student_id="2504310101",
+                name="库中姓名",
+                teacher_id=teacher.id,
+                source="batch",
+            ))
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            _upload(db, tmp_path, teacher, "2504310101", "表单姓名")
+
+            student = db.query(Student).one()
+            assert student.name == "库中姓名"
+            assert student.source == "batch"
+    finally:
+        engine.dispose()
+
+
 def test_upload_reuses_existing_student(tmp_path):
     engine = _engine()
     try:

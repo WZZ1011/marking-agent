@@ -12,6 +12,11 @@ import re
 import zipfile
 from dataclasses import dataclass, field
 
+from automaticgradingagentproject.core.enums.import_issue_enum import (
+    ImportIssueCategoryEnum,
+    ImportIssueReasonEnum,
+)
+
 # 安全上限：防止异常/恶意压缩包撑爆内存或磁盘。
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_ENTRIES = 5000
@@ -49,6 +54,13 @@ class StudentUnit:
     source: StudentFile | None = None
     skip_reason: str | None = None
     notes: list[str] = field(default_factory=list)
+    source_name: str = ""                                  # 外层条目原始名
+    issue_reason: ImportIssueReasonEnum | None = None      # 阻断型原因
+    extra_files: list[str] = field(default_factory=list)   # 多出来的同类文件
+
+    @property
+    def issue_category(self) -> ImportIssueCategoryEnum | None:
+        return self.issue_reason.category if self.issue_reason else None
 
 
 @dataclass
@@ -74,6 +86,7 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
             if info.is_dir():
                 continue
             name = _decode_zip_name(info)
+            source_name = name
             if _is_ignored(name):
                 continue
 
@@ -85,13 +98,26 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
                     StudentUnit(
                         student_id="",
                         student_name="",
+                        source_name=source_name,
                         skip_reason=f"无法识别学生单元：{name}",
+                        issue_reason=ImportIssueReasonEnum.UNRECOGNIZED_UNIT,
                     )
                 )
                 continue
 
             student_id = match.group("student_id")
             student_name = match.group("name").strip()
+            if not student_name:
+                units.append(
+                    StudentUnit(
+                        student_id=student_id,
+                        student_name="",
+                        source_name=source_name,
+                        skip_reason=f"无法识别学生单元：{source_name}",
+                        issue_reason=ImportIssueReasonEnum.UNRECOGNIZED_UNIT,
+                    )
+                )
+                continue
             notes: list[str] = []
 
             _charge(budget, info)
@@ -100,7 +126,9 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
                     StudentUnit(
                         student_id=student_id,
                         student_name=student_name,
+                        source_name=source_name,
                         skip_reason="学生 zip 已加密，无法读取",
+                        issue_reason=ImportIssueReasonEnum.BROKEN_ARCHIVE,
                     )
                 )
                 continue
@@ -112,7 +140,9 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
                     StudentUnit(
                         student_id=student_id,
                         student_name=student_name,
+                        source_name=source_name,
                         skip_reason=f"学生 zip 读取失败：{exc}",
+                        issue_reason=ImportIssueReasonEnum.BROKEN_ARCHIVE,
                     )
                 )
                 continue
@@ -123,7 +153,9 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
                     StudentUnit(
                         student_id=student_id,
                         student_name=student_name,
+                        source_name=source_name,
                         skip_reason="学生单元不是有效的 zip",
+                        issue_reason=ImportIssueReasonEnum.BROKEN_ARCHIVE,
                     )
                 )
                 continue
@@ -139,12 +171,21 @@ def parse_batch(zip_bytes: bytes) -> list[StudentUnit]:
                     StudentUnit(
                         student_id=student_id,
                         student_name=student_name,
+                        source_name=source_name,
+                        notes=notes,
                         skip_reason=f"学生单元读取失败：{exc}",
+                        issue_reason=ImportIssueReasonEnum.BROKEN_ARCHIVE,
                     )
                 )
                 continue
             units.append(
-                _build_unit(student_id, student_name, files=files, notes=notes)
+                _build_unit(
+                    student_id,
+                    student_name,
+                    source_name=source_name,
+                    files=files,
+                    notes=notes,
+                )
             )
 
     return units
@@ -190,22 +231,26 @@ def _expand_zip(
 def _build_unit(
     student_id: str,
     student_name: str,
+    source_name: str,
     files: list[tuple[str, bytes]],
     notes: list[str],
 ) -> StudentUnit:
     docx: StudentFile | None = None
     source: StudentFile | None = None
+    extra_files: list[str] = []
     for name, data in files:
         ext = posixpath.splitext(name)[1].lower()
         if ext == ".docx":
             if docx is None:
                 docx = StudentFile(original_name=name, data=data)
             else:
+                extra_files.append(name)
                 notes.append(f"{name}: 多余的报告，只取第一份")
         elif ext in _SUPPORTED_SOURCE_EXTS:
             if source is None:
                 source = StudentFile(original_name=name, data=data)
             else:
+                extra_files.append(name)
                 notes.append(f"{name}: 多个源码文件，只取第一个")
         elif ext == ".h":
             notes.append(f"{name}: 头文件，已忽略")
@@ -218,16 +263,20 @@ def _build_unit(
         return StudentUnit(
             student_id=student_id,
             student_name=student_name,
+            source_name=source_name,
             source=source,
             skip_reason="没有可用的 .docx 报告",
             notes=notes,
+            issue_reason=ImportIssueReasonEnum.MISSING_REPORT,
         )
     return StudentUnit(
         student_id=student_id,
         student_name=student_name,
+        source_name=source_name,
         docx=docx,
         source=source,
         notes=notes,
+        extra_files=extra_files,
     )
 
 

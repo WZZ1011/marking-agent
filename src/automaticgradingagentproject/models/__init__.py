@@ -1,3 +1,4 @@
+from automaticgradingagentproject.models.import_issue import ImportIssue
 from automaticgradingagentproject.models.marking import (
     Code,
     Document,

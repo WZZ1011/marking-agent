@@ -3,6 +3,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from automaticgradingagentproject.core.enums.import_issue_enum import (
+    ImportIssueCategoryEnum,
+    ImportIssueReasonEnum,
+)
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 
 
@@ -226,7 +230,13 @@ class UploadBatchItem(BaseModel):
     student_id: str = Field("", description="学号（无法识别时为空）")
     student_name: str = Field("", description="学生姓名（无法识别时为空）")
     status: Literal["imported", "skipped", "failed"] = Field(..., description="导入结果")
-    reason: str | None = Field(None, description="跳过/失败原因或备注")
+    reason: str | None = Field(None, description="人类可读的跳过/失败原因或备注")
+    category: ImportIssueCategoryEnum | None = Field(
+        None, description="问题类别 A/B/C/D；无问题时为空"
+    )
+    reason_code: ImportIssueReasonEnum | None = Field(
+        None, description="问题原因枚举码；无问题时为空"
+    )
     doc_id: int | None = Field(None, description="报告ID")
     code_id: int | None = Field(None, description="源代码ID")
 
@@ -236,4 +246,30 @@ class UploadBatchResponse(BaseModel):
     imported: int = Field(..., description="成功导入数量")
     skipped: int = Field(..., description="跳过数量")
     failed: int = Field(..., description="失败数量")
+    issue_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="本批按类别 A/B/C/D 汇总的问题处理次数",
+    )
     items: list[UploadBatchItem] = Field(default_factory=list, description="逐学生结果")
+
+
+class ImportIssueOut(BaseModel):
+    id: int
+    topic_id: int
+    category: ImportIssueCategoryEnum
+    reason_code: ImportIssueReasonEnum
+    student_id: str | None = None
+    student_name: str | None = None
+    source_name: str
+    message: str
+    first_seen_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    resolved_at: datetime | None = None
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ImportIssueListResponse(BaseModel):
+    total: int = Field(..., description="问题总数")
+    page: int = Field(..., description="当前页码")
+    size: int = Field(..., description="每页数量")
+    items: list[ImportIssueOut] = Field(default_factory=list, description="问题列表")

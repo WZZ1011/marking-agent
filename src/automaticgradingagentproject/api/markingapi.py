@@ -1,13 +1,28 @@
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from automaticgradingagentproject.core import auth
 from automaticgradingagentproject.core.database import get_db
-from automaticgradingagentproject.core.exception import TopicNotFound
+from automaticgradingagentproject.core.enums.import_issue_enum import (
+    ImportIssueCategoryEnum,
+    ImportIssueReasonEnum,
+)
+from automaticgradingagentproject.core.exception import (
+    ImportIssueNotFound,
+    TopicNotFound,
+)
 from automaticgradingagentproject.core.rule_types import rule_type_items
 from automaticgradingagentproject.core.save_upload_file import save_upload_file
 from automaticgradingagentproject.core.zip_importer import MAX_UPLOAD_BYTES
@@ -75,6 +90,55 @@ def upload_batch(db: Annotated[Session, Depends(get_db)],
     except ValueError as exc:
         # 损坏/非法 zip（ZipImportError 是 ValueError 子类）
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@marking_router.get(
+    "/import_issues",
+    response_model=markingschemas.ImportIssueListResponse,
+)
+def list_import_issues(
+        db: Annotated[Session, Depends(get_db)],
+        current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
+        topic_id: int | None = Query(None, ge=1, description="按专题过滤"),
+        category: ImportIssueCategoryEnum | None = Query(
+            None, description="按类别过滤"
+        ),
+        reason_code: ImportIssueReasonEnum | None = Query(
+            None, description="按原因码过滤"
+        ),
+        include_resolved: bool = Query(
+            False, description="是否包含已忽略的问题"
+        ),
+        page: int = Query(1, ge=1, description="页码，从1开始"),
+        size: int = Query(20, ge=1, le=100, description="每页数量")):
+    """老师查看自己班级的导入问题清单。"""
+    return marking_service.list_import_issues(
+        db,
+        current_teacher.id,
+        topic_id=topic_id,
+        category=category,
+        reason_code=reason_code,
+        include_resolved=include_resolved,
+        page=page,
+        size=size,
+    )
+
+
+@marking_router.post(
+    "/import_issues/{issue_id}/ignore",
+    response_model=markingschemas.ImportIssueOut,
+)
+def ignore_import_issue(
+        issue_id: int,
+        db: Annotated[Session, Depends(get_db)],
+        current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)]):
+    """忽略一条导入问题；问题再次出现时会自动重新激活。"""
+    try:
+        return marking_service.ignore_import_issue(
+            db, current_teacher.id, issue_id
+        )
+    except ImportIssueNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @marking_router.post("/insert_topic", response_model=markingschemas.InsertTopicResponse)

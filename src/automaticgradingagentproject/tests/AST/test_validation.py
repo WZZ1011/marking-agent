@@ -170,8 +170,17 @@ class TestValidation:
             validate_source("int main( {", TOPIC1)
 
     def test_missing_semicolon_reports_parse_error(self):
-        with pytest.raises(SourceParseError, match="第 1 行"):
+        with pytest.raises(SourceParseError, match="line 1"):
             validate_source("struct Example {int field};", TOPIC1)
+
+    def test_top_count_counts_categories_not_occurrences(self):
+        code = "void f(){std::sort(a,a+3); std::stable_sort(a,a+3); ::qsort(a,3,4,cmp);}"
+        single = validate_source(code, [R.TOPIC1_NO_STD_SORT])["ast_error"]
+        assert single == {"count": 1, R.TOPIC1_NO_STD_SORT.value: {"count": 3}}
+        both = validate_source(code, [R.TOPIC1_NO_STD_SORT, R.TOPIC1_REQUIRE_SELF_QUICK_SORT])["ast_error"]
+        assert both["count"] == 2
+        assert both[R.TOPIC1_NO_STD_SORT.value]["count"] == 3
+        assert both[R.TOPIC1_REQUIRE_SELF_QUICK_SORT.value]["count"] == 1
 
     def test_bad_paths(self):
         with pytest.raises(ValueError):

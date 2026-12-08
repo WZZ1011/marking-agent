@@ -16,6 +16,7 @@ from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.enums.sandbox_status_enum import (
     SandboxExecutionStatus,
 )
+from automaticgradingagentproject.core.rule_types import RULE_TYPE_META
 
 load_dotenv()
 llm=init_chat_model("deepseek:deepseek-chat", temperature=0)
@@ -108,8 +109,19 @@ def _report_prompt(report: dict) -> str:
         f"总分：{_score_text(report.get('total_score'))}",
         f"最终得分：{report.get('final_score_text') or _score_text(report.get('final_score'))}",
         f"扣分合计：{report.get('total_deduction_text') or _score_text(report.get('total_deduction'))}",
-        "",
     ]
+    if report.get("submission_complete") is False:
+        lines.append("保底分：未启用（未同时提交非空的报告和源码文件）")
+    elif report.get("guaranteed_score"):
+        lines.append(
+            "保底分："
+            f"{report.get('guaranteed_score_text') or _score_text(report.get('guaranteed_score'))}"
+        )
+        lines.append(
+            "可扣分总额："
+            f"{report.get('deductible_score_text') or _score_text(report.get('deductible_score'))}"
+        )
+    lines.append("")
 
     if deducted:
         lines.append("【扣分明细（评语中的数字必须原样引用）】")
@@ -120,11 +132,12 @@ def _report_prompt(report: dict) -> str:
             )
             lines.append(
                 f"   计分方式：权重 {entry.get('weight_percent')}%，"
-                f"上限 {entry.get('max_hits')} 项，按 {entry.get('applied')} 项计。"
+                f"等级上限 {entry.get('max_level')}，"
+                f"按 {entry.get('de_level')} 级计扣。"
             )
             if entry.get("note"):
                 lines.append(f"   说明：{entry['note']}")
-            if entry.get("weight_percent") == 0 and entry.get("applied"):
+            if entry.get("weight_percent") == 0 and entry.get("de_level"):
                 lines.append("   说明：发现该模块问题，但该模块权重为 0，未扣分。")
             details = _render_entry_details(entry)
             if details:
@@ -153,6 +166,32 @@ def _report_prompt(report: dict) -> str:
                 )
         lines.append("")
 
+    code_consistency = report.get("code_consistency")
+    if isinstance(code_consistency, dict):
+        label = RULE_TYPE_META[RuleTypeEnum.REPORT_CODE_MATCH]["label"]
+        lines.append("【仅供参考，不参与评分】")
+        checked = code_consistency.get("checked") is True
+        count = code_consistency.get("count") or 0
+        if not checked:
+            lines.append(
+                f"- {label}：未完成核对（可能与源码读取或文档/源码配对有关），"
+                "仅供参考，不参与评分。"
+            )
+        elif count:
+            lines.append(
+                f"- {label}：发现 {_score_text(count)} 处代码片段与源码不一致，"
+                "仅供参考，不参与评分。"
+            )
+        else:
+            lines.append(
+                f"- {label}：已核对，未发现代码片段与源码不一致，"
+                "仅供参考，不参与评分。"
+            )
+        messages = _render_messages(code_consistency.get("messages"))
+        if messages:
+            lines.append(f"  详情：{messages}")
+        lines.append("")
+
     chapters = report.get("chapters")
     if isinstance(chapters, list) and chapters:
         normalized = []
@@ -173,6 +212,10 @@ def _report_prompt(report: dict) -> str:
         "如果明细里有权重为 0 的命中项，说明发现了问题但未扣分，不要编造其他问题。",
         "5. 纯文本，不要 Markdown；用序号和空行分隔；语气像老师，简洁明了，最后鼓励并总结。",
         "6. 同一份报告必须使用相同的扣分明细；可以改变措辞，但不能改变事实和数字。",
+        "7. 【仅供参考，不参与评分】中的代码一致性信息只能作为参考提醒，"
+        "不得写成扣分项，不得计入扣分合计，也不得据此改变最终得分。",
+        "8. 保底分是系统规则，不是额外奖励；不得把保底分写成加分项，"
+        "也不得自行加回分数或改写最终得分。",
     ])
     return "\n".join(lines)
 
@@ -245,7 +288,12 @@ async def llm_comment_(
 
 def _meaning_report(message: str) -> dict:
     """语义分析不可用时返回的错误报告，score_ 会跳过该模块扣分。"""
-    return {RuleTypeEnum.MEANING_ANALYSIS.value: {"count": 0, "error_message": message}}
+    return {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "skipped",
+            "error_message": message,
+        }
+    }
 
 
 _GRADE_BY_LETTER: dict[str, MeaningGradeEnum] = {
@@ -272,11 +320,13 @@ def parse_meaning_grade(text: str | None) -> MeaningGradeEnum | None:
 
 async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
                                material_sandbox: dict) -> dict:
-    """判断报告语义档位，返回评分模块可直接消费的字典。
+    """判断报告语义档位，返回评分模块可直接消费的事实。
 
-    - A：逻辑自洽且与其他模块反馈符合（count=0）
-    - B：逻辑自洽但与其他模块反馈不符（count=1）
-    - C：章节之间存在逻辑不自洽（count=2）
+    - A：逻辑自洽且与其他模块反馈符合
+    - B：逻辑自洽但与其他模块反馈不符
+    - C：章节之间存在逻辑不自洽
+
+    ``count`` 不再承担严重度语义；评分适配层只读取 ``grade``。
     """
     contents = material_doc.get("contents") if isinstance(material_doc, dict) else None
     if not contents:
@@ -308,8 +358,8 @@ async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
 
     return {
         RuleTypeEnum.MEANING_ANALYSIS.value: {
-            "count": grade.severity,
-            grade.value: {"count": 1},
+            "status": "evaluated",
+            "grade": grade.value,
         }
     }
 

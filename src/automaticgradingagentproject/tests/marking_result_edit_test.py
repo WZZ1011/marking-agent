@@ -21,8 +21,7 @@ from automaticgradingagentproject.services import agent_service, marking_service
 WEIGHTS = {
     RuleTypeEnum.FORMAT_ERROR.value: 10,
     RuleTypeEnum.CHAPTER_MISSING.value: 10,
-    RuleTypeEnum.REPORT_CODE_MATCH.value: 10,
-    RuleTypeEnum.AST_ERROR.value: 15,
+    RuleTypeEnum.AST_ERROR.value: 25,
     RuleTypeEnum.RUNNING_NO_RESULT.value: 20,
     RuleTypeEnum.RUNNING_RESULT_ERROR.value: 25,
     RuleTypeEnum.MEANING_ANALYSIS.value: 10,
@@ -69,9 +68,11 @@ class _FakeGraph:
         self.score = score
         self.error = error
         self.calls = 0
+        self.states = []
 
     async def ainvoke(self, state):
         self.calls += 1
+        self.states.append(state)
         if self.error is not None:
             raise self.error
         return {"llm_comment": self.comment, "output": {"score": self.score}}
@@ -161,6 +162,9 @@ async def test_marking_single_success(monkeypatch):
             assert result["score"] == 77
             assert result["llm_comment"] == "单条新评语"
             assert fake.calls == 1
+            # 路径必须在 commit 让 ORM 属性过期之前复制进 basic。
+            assert fake.states[0]["basic"]["doc_path"] == "doc1.docx"
+            assert fake.states[0]["basic"]["code_path"] == "code1.cpp"
             db.expire_all()
             row = db.get(LLMComment, 1)
             assert row.comment == "单条新评语"

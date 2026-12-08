@@ -8,6 +8,7 @@ from automaticgradingagentproject.core.enums.import_issue_enum import (
     ImportIssueReasonEnum,
 )
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
+from automaticgradingagentproject.core.score import GUARANTEED_SCORE
 
 
 class InsertTopicRuleRequest(BaseModel):
@@ -30,12 +31,18 @@ class DeleteTopicRuleRequest(BaseModel):
 class InsertTopicRequest(BaseModel):
     name: str = Field(..., description="主题名称")
     description: str | None = Field(None, description="主题描述")
-    total_score: int = Field(..., gt=0, description="主题总分（必须大于 0）")
+    total_score: int = Field(
+        ..., gt=GUARANTEED_SCORE,
+        description=f"主题总分（必须大于保底分 {GUARANTEED_SCORE}）",
+    )
 
 class UpdateTopicRequest(BaseModel):
     name: str | None = Field(None, description="主题名称")
     description: str | None = Field(None, description="主题描述")
-    total_score: int | None = Field(None, description="主题总分")
+    total_score: int | None = Field(
+        None, gt=GUARANTEED_SCORE,
+        description=f"主题总分（必须大于保底分 {GUARANTEED_SCORE}）",
+    )
     
 class PaginationRequest(BaseModel):
     page: int = Field(1, ge=1, description="页码，从1开始")

@@ -1,15 +1,33 @@
 """Tree-sitter CST 的命名节点视图"""
 import re
 
-from tree_sitter import Language, Parser
-import tree_sitter_cpp
+try:
+    from tree_sitter import Language, Parser
+    import tree_sitter_c
+    import tree_sitter_cpp
+    _IMPORT_ERROR = None
+except Exception as exc:  # 解析器依赖缺失属于环境问题，交给上层降级而不是让导入失败
+    Language = Parser = tree_sitter_c = tree_sitter_cpp = None
+    _IMPORT_ERROR = exc
 
+# 扩展名与语言名的对应不依赖语法库是否加载成功，避免解析器故障被误判成源码问题。
+SUPPORTED_LANGUAGES = ("c", "cpp")
+LANGUAGES = {}
+if _IMPORT_ERROR is None:
+    try:
+        LANGUAGES = {"c": Language(tree_sitter_c.language()), "cpp": Language(tree_sitter_cpp.language())}
+    except Exception as exc:
+        _IMPORT_ERROR = exc
 
 LOOPS = ("for_statement", "while_statement", "do_statement", "for_range_loop")
 
 
 class SourceParseError(ValueError):
     """源码无法完整解析，不能据此生成扣分结果。"""
+
+
+class ParserRuntimeError(RuntimeError):
+    """解析器自身不可用或崩溃，与学生源码无关。"""
 
 
 def walk(node):
@@ -28,8 +46,17 @@ def nodes(node, *kinds):
     return [item for item in walk(node) if item.type in kinds]
 
 
-def parse(source: str):
-    root = Parser(Language(tree_sitter_cpp.language())).parse(source.encode("utf-8")).root_node
+def parse(source: str, language="cpp"):
+    if _IMPORT_ERROR is not None:
+        raise ParserRuntimeError(
+            f"parser unavailable: tree-sitter failed to load ({type(_IMPORT_ERROR).__name__})")
+    if language not in LANGUAGES:
+        raise ValueError(f"unsupported source language: {language}")
+    try:
+        root = Parser(LANGUAGES[language]).parse(source.encode("utf-8")).root_node
+    except Exception as exc:
+        raise ParserRuntimeError(
+            f"parser crashed while parsing source ({type(exc).__name__})") from exc
     if root.has_error:
         # 缺失的分号等标点是匿名节点，不能只遍历 named_children。
         bad = root
@@ -38,7 +65,9 @@ def parse(source: str):
             if child is None:
                 break
             bad = child
-        raise SourceParseError(f"C++ 解析失败：第 {bad.start_point.row + 1} 行，第 {bad.start_point.column + 1} 字节列")
+        detail = f'missing "{bad.type}"' if bad.is_missing else "unexpected syntax"
+        raise SourceParseError(f"source has syntax error at line {bad.start_point.row + 1}, "
+                               f"column {bad.start_point.column + 1}: {detail}")
     return root
 
 

@@ -3,19 +3,18 @@
 对外入口只有 ``doc_parsing(doc_id, code_id) -> dict``。内部按三层组织：
 
 - 加载层：把 docx 完整结构读进来（不是只取纯文本）；
-- 抽取层：按固定章节切块，代码片段走哨兵标记；
-- 校验层：格式/章节/代码一致性结果按规则项计数，**只记录不抛异常**。
+- 抽取层：按固定章节切块，代码标记行与占位行静默剔除；
+- 校验层：格式/章节结果按规则项计数，**只记录不抛异常**。
 
 只支持官方固定模板；不支持自由格式文档。详细契约与决策见
 记忆目录的 ``doc-parsing-plan.md``。
 
 ⚠️ 与沙箱门面一样，本文件位于 ``core/`` 但会反向 import ``services`` 取
-``Document`` / ``Code`` 记录。实现时保持“入口全异常降级”，不要向上抛。
+``Document`` 记录。实现时保持“入口全异常降级”，不要向上抛。
 """
 
 from __future__ import annotations
 
-import codecs
 import re
 import zipfile
 from collections.abc import Iterator
@@ -73,10 +72,7 @@ _BARE_CHAPTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (canonical, _chapter_regex(canonical, numbered=False)) for canonical in REQUIRED_CHAPTERS
 )
 
-# 代码哨兵：独占一行。模板用 HTML 注释写法；旧样本的方括号写法继续兼容。
-CODE_BEGIN_PREFIX = "<!-- CODE_BEGIN -->"
-CODE_END_MARKER = "<!-- CODE_END -->"
-# 模板自带的占位行：学生没粘代码时按空片段处理，不拿去和源码比对。
+# 代码标记与模板占位行：仅用于静默剔除，不做代码校验。
 CODE_PLACEHOLDER = "请将代码粘贴到此处"
 
 _COMMENT_BEGIN_RE = re.compile(r"^<!--\s*CODE_BEGIN\s*-->\s*$", re.IGNORECASE)
@@ -97,29 +93,6 @@ _MAX_DOCX_BYTES = 20 * 1024 * 1024
 _MAX_DOCX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 _MAX_XML_PART_BYTES = 32 * 1024 * 1024
 _MAX_COMPRESSION_RATIO = 100
-_MAX_SOURCE_BYTES = 5 * 1024 * 1024
-
-# 代码片段与源码比对前的全角标点归一。
-_FULLWIDTH_TRANSLATION = str.maketrans(
-    {
-        "，": ",",
-        "。": ".",
-        "；": ";",
-        "：": ":",
-        "！": "!",
-        "？": "?",
-        "（": "(",
-        "）": ")",
-        "【": "[",
-        "】": "]",
-        "“": '"',
-        "”": '"',
-        "‘": "'",
-        "’": "'",
-        "、": ",",
-        "　": " ",
-    }
-)
 
 # 小节标题（1.1 / 2.3.1），用于行距校验时跳过标题段。
 _NUMBERED_HEADING_RE = re.compile(r"^\s*\d+(?:[\.、．]\d+)+\s*\S")
@@ -142,34 +115,6 @@ class ChapterBlock:
     end_index: int
     via_fallback: bool = False  # True = 该章靠“格式兜底”而不是标题样式命中
     lines: list[tuple[int, str]] = field(default_factory=list)
-
-
-@dataclass
-class CodeSnippet:
-    """哨兵标记圈出的代码片段。``filename`` 允许为空串。
-
-    ``start_index`` / ``end_index`` 与 ``ChapterBlock`` 使用同一坐标空间
-    （扁平化后的正文条目 0 基下标，闭区间），标记行本身计入区间，便于从
-    contents 剔除。
-    """
-
-    filename: str
-    text: str
-    start_index: int
-    end_index: int
-
-
-@dataclass
-class _ResolvedInputs:
-    """从 DB 取出的路径与配对信息（关 Session 前完成取值）。"""
-
-    doc_path: str
-    doc_file_name: str
-    code_path: str
-    doc_user_id: str
-    doc_topic_id: int
-    code_user_id: str
-    code_topic_id: int
 
 
 _W_P = qn("w:p")
@@ -238,21 +183,6 @@ def _item_text(item: Any) -> str:
             rows.append("\t".join(cells))
         return "\n".join(rows)
     return ""
-
-
-def _iter_text_lines(item: Any) -> Iterator[str]:
-    """条目内的文本行：段落一行，表格逐单元格段落展开（哨兵识别用）。"""
-    if isinstance(item, Paragraph):
-        yield _paragraph_text(item)
-    elif isinstance(item, Table):
-        seen_cells: set[Any] = set()
-        for row in item.rows:
-            for cell in row.cells:
-                if cell._tc in seen_cells:
-                    continue
-                seen_cells.add(cell._tc)
-                for paragraph in cell.paragraphs:
-                    yield _paragraph_text(paragraph)
 
 
 def _style_chain(style: Any) -> Iterator[Any]:
@@ -468,10 +398,6 @@ def _effective_line_spacing(paragraph: Paragraph) -> float | None:
     return None
 
 
-def _marker_label(filename: str, index: int) -> str:
-    return filename or f"第 {index + 1} 个内容块"
-
-
 def _load_document(path: str) -> Any:
     """打开 docx，返回 python-docx 的完整结构对象。
 
@@ -516,45 +442,6 @@ def _load_document(path: str) -> Any:
         return DocxDocument(str(file_path))
     except Exception as exc:
         raise ValueError("不是合法的 .docx 文件") from exc
-
-
-_BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = (
-    (codecs.BOM_UTF32_LE, "utf-32"),
-    (codecs.BOM_UTF32_BE, "utf-32"),
-    (codecs.BOM_UTF8, "utf-8-sig"),
-    (codecs.BOM_UTF16_LE, "utf-16"),
-    (codecs.BOM_UTF16_BE, "utf-16"),
-)
-
-
-def _read_source(path: str) -> str:
-    """读源码文本：BOM 检测 → utf-8 → gbk → utf-8(errors="replace")。
-
-    与沙箱门面保持同一口径；不要因编码猜错让整单失败。UTF-16/32 靠 BOM 识别，
-    避免被 gbk 静默解成 NUL 交错的乱码后误报“代码不一致”。
-    """
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise FileNotFoundError("源码文件不存在")
-    try:
-        size = file_path.stat().st_size
-    except OSError as exc:
-        raise ValueError("源码文件无法访问") from exc
-    if size > _MAX_SOURCE_BYTES:
-        raise ValueError("源码文件超过 5MB，请精简后重新上传")
-    try:
-        data = file_path.read_bytes()
-    except OSError as exc:
-        raise ValueError("源码文件不可读") from exc
-    for bom, encoding in _BOM_ENCODINGS:
-        if data.startswith(bom):
-            return data.decode(encoding)
-    for encoding in ("utf-8-sig", "gbk"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
 
 
 def _locate_chapters(document: Any) -> list[ChapterBlock]:
@@ -619,35 +506,26 @@ def _locate_chapters(document: Any) -> list[ChapterBlock]:
     return blocks
 
 
-def _extract_content(
-    blocks: list[ChapterBlock],
-    snippets: list[CodeSnippet],
-    marker_indices: set[int],
-) -> dict[str, str]:
-    """生成 ``contents``：章节名 → 该章文本（str），按文档顺序；剔除代码片段。
+def _extract_content(blocks: list[ChapterBlock]) -> dict[str, str]:
+    """生成 ``contents``：章节名 → 该章文本（str），按文档顺序。
 
-    ``marker_indices`` 里是未配对（如多余 ``[CODE_END]``）的标记行，同样剔除，
-    避免标记文本污染正文。同名章节（三个专题）按顺序用 ``\n`` 续接到同一 key，
-    不丢文本。
+    代码标记行与模板占位行静默剔除，代码内容本身保留。同名章节（三个专题）
+    按顺序用 ``\n`` 续接到同一 key，不丢文本。
 
     六个必需章节里，**没定位到**或**定位到但除标题外没有正文**的，统一补一条
     ``f"chapter_none_{章节名}": "none"``，让下游按章节名取值时永远拿得到键。
     """
-    excluded = set(marker_indices)
-    for snippet in snippets:
-        excluded.update(range(snippet.start_index, snippet.end_index + 1))
     contents: dict[str, str] = {}
     for block in blocks:
         lines = block.lines or [(block.start_index, block.text)]
-        kept = [text for index, text in lines if index not in excluded]
+        kept: list[str] = []
+        for _index, text in lines:
+            cleaned = _strip_noise_lines(text)
+            if cleaned.strip():
+                kept.append(cleaned)
         body = [text for text in kept[1:] if text.strip()]  # 首行是章节标题
-        has_snippet = any(
-            snippet.start_index <= block.end_index
-            and snippet.end_index >= block.start_index
-            for snippet in snippets
-        )
-        # 只有标题、又没有代码片段 → 视作“没有内容”
-        if not body and not has_snippet:
+        # 只有标题、又没有正文 → 视作“没有内容”
+        if not body:
             continue
         text = "\n".join(kept).strip()
         if not text:
@@ -678,7 +556,7 @@ def _is_end_marker(text: str) -> bool:
 
 
 def _full_text_line(raw_line: str) -> str | None:
-    """过滤空行、哨兵行、占位行；保留原始行（含代码缩进）。"""
+    """过滤空行、代码标记行、占位行；保留原始行（含代码缩进）。"""
     text = raw_line.strip()
     if not text or text == CODE_PLACEHOLDER:
         return None
@@ -686,6 +564,26 @@ def _full_text_line(raw_line: str) -> str | None:
     if _match_begin_marker(marker_text) is not None or _is_end_marker(marker_text):
         return None
     return raw_line
+
+
+def _is_noise_text(text: str) -> bool:
+    """整段文本是否只有代码标记行/模板占位行。"""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    marker_text = stripped.translate(_MARKER_TRANSLATION)
+    return (
+        marker_text == CODE_PLACEHOLDER
+        or _match_begin_marker(marker_text) is not None
+        or _is_end_marker(marker_text)
+    )
+
+
+def _strip_noise_lines(text: str) -> str:
+    """去掉代码标记行/占位行与空行，其余行原样保留。"""
+    return "\n".join(
+        raw for raw in text.splitlines() if _full_text_line(raw) is not None
+    )
 
 
 def _table_full_text_lines(table: Table) -> list[str]:
@@ -729,128 +627,14 @@ def _extract_full_text(document: Any) -> str:
     return "\n".join(lines)
 
 
-def _extract_code_snippets(
-    document: Any,
-    blocks: list[ChapterBlock],
-) -> tuple[list[CodeSnippet], list[str], set[int]]:
-    """收集 ``<!-- CODE_BEGIN -->`` / ``<!-- CODE_END -->`` 之间的代码块。
-
-    旧样本的 ``[CODE_BEGIN:文件名]`` / ``[CODE_END]`` 写法仍兼容；模板自带的
-    占位行 ``请将代码粘贴到此处`` 不计入片段文本（未粘代码 → 报“空片段”）。
-
-    返回 ``(片段列表, 问题消息列表, 标记所在条目下标集合)``；未闭合、空块、
-    全文没有标记都只记录问题，不在这里抛异常。表格单元格里的段落参与扫描；
-    哨兵区间遇到章节标题时强制截断，避免错位的 ``[CODE_END]`` 吞掉后续章节。
-    """
-    items = list(_iter_body_items(document))
-    chapter_starts = {block.start_index for block in blocks}
-    snippets: list[CodeSnippet] = []
-    issues: list[str] = []
-    marker_indices: set[int] = set()
-    open_index: int | None = None
-    open_name = ""
-    inner_lines: list[str] = []
-    saw_marker = False
-
-    for index, item in enumerate(items):
-        if open_index is not None and index in chapter_starts:
-            issues.append(
-                f"代码标记未闭合：{_marker_label(open_name, open_index)} "
-                f"在下一章节前截断，缺少 {CODE_END_MARKER}"
-            )
-            snippets.append(
-                CodeSnippet(
-                    filename=open_name,
-                    text="\n".join(inner_lines),
-                    start_index=open_index,
-                    end_index=max(open_index, index - 1),
-                )
-            )
-            open_index = None
-            open_name = ""
-            inner_lines = []
-
-        for line in _iter_text_lines(item):
-            text = line.strip()
-            marker_text = text.translate(_MARKER_TRANSLATION)
-            begin_name = _match_begin_marker(marker_text)
-            if begin_name is not None:
-                saw_marker = True
-                marker_indices.add(index)
-                if open_index is not None:
-                    issues.append(
-                        f"代码标记未闭合：{_marker_label(open_name, open_index)} 缺少 {CODE_END_MARKER}"
-                    )
-                    snippets.append(
-                        CodeSnippet(
-                            filename=open_name,
-                            text="\n".join(inner_lines),
-                            start_index=open_index,
-                            end_index=max(open_index, index - 1),
-                        )
-                    )
-                open_index = index
-                open_name = begin_name
-                inner_lines = []
-                continue
-
-            if _is_end_marker(marker_text):
-                saw_marker = True
-                marker_indices.add(index)
-                if open_index is None:
-                    issues.append(
-                        f"代码标记不配对：第 {index + 1} 个内容块出现多余的 {CODE_END_MARKER}"
-                    )
-                    continue
-                if not any(inner.strip() for inner in inner_lines):
-                    issues.append(f"代码片段为空：{_marker_label(open_name, open_index)}")
-                snippets.append(
-                    CodeSnippet(
-                        filename=open_name,
-                        text="\n".join(inner_lines),
-                        start_index=open_index,
-                        end_index=index,
-                    )
-                )
-                open_index = None
-                open_name = ""
-                inner_lines = []
-                continue
-
-            if open_index is not None:
-                if text != CODE_PLACEHOLDER:
-                    inner_lines.append(line)
-
-    if open_index is not None:
-        issues.append(
-            f"代码标记未闭合：{_marker_label(open_name, open_index)} 缺少 {CODE_END_MARKER}"
-        )
-        # 与“下一章节前截断”同口径：已收集的内容按代码处理，区间到文末。
-        snippets.append(
-            CodeSnippet(
-                filename=open_name,
-                text="\n".join(inner_lines),
-                start_index=open_index,
-                end_index=len(items) - 1,
-            )
-        )
-    if not saw_marker:
-        issues.append(f"未找到代码标记：{CODE_BEGIN_PREFIX} 与 {CODE_END_MARKER}")
-    return snippets, issues, marker_indices
-
-
-def _check_line_spacing(
-    document: Any,
-    snippets: list[CodeSnippet],
-    marker_indices: set[int],
-) -> list[str]:
+def _check_line_spacing(document: Any) -> list[str]:
     """检查正文非空段落的行距是否为 1.25 倍（``w:line=300`` + ``auto``）。
 
     范围从首个「文本命中章节名」的段落一直到文末；一个标题都识别不出时跳过
     检查（缺失由 ``chapter_missing`` 体现，不再回退整篇）。章节标题、任意级别
-    标题样式、编号小节标题、代码标记与片段区间、表格、页眉页脚跳过。
-    消息按“汇总一条 + 首个位置”粒度，位置同时给正文段落序号与正文条目序号
-    （后者与代码标记消息同一坐标）。段落文本与标题级别只算一次，两个循环共用。
+    标题样式、编号小节标题、代码标记行与占位行、表格、页眉页脚跳过。
+    消息按“汇总一条 + 首个位置”粒度，位置同时给正文段落序号与正文条目序号。
+    段落文本与标题级别只算一次，两个循环共用。
     """
     items = list(_iter_body_items(document))
     texts: dict[int, str] = {}
@@ -872,9 +656,6 @@ def _check_line_spacing(
     if not title_indices:
         return []
     scope_start, scope_end = min(title_indices), len(items) - 1
-    excluded = set(marker_indices)
-    for snippet in snippets:
-        excluded.update(range(snippet.start_index, snippet.end_index + 1))
 
     bad: list[int] = []
     for index, item in enumerate(items):
@@ -885,7 +666,7 @@ def _check_line_spacing(
         text = texts.get(index)
         if not text:
             continue
-        if index in title_indices or index in excluded:
+        if index in title_indices or _is_noise_text(text):
             continue
         if index in levels:
             level = levels[index]
@@ -1254,68 +1035,8 @@ def _check_page_number(document: Any) -> list[str]:
     return messages
 
 
-_FILENAME_RE = re.compile(
-    r"^(?P<student_id>[0-9]{8,12})-(?P<name>[一-鿿·]+)"
-    r"-专题[一二三四五六七八九十百]+.*\.docx$",
-    re.IGNORECASE,
-)
-
-
-def _check_filename(file_name: str) -> list[str]:
-    """校验报告文件名：``8–12 位学号-姓名-专题X…docx``。
-
-    ``file_name`` 是数据库里保存的上传原名；只校验命名格式，不比较上传账号
-    （``user_id`` 不是学号）。历史记录（``file_name`` 为 NULL）没有原名可查，
-    按“无法校验”返回 ``[]``，不制造假错误。
-    """
-    name = file_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    if not name:
-        return []
-    if _FILENAME_RE.match(name) is None:
-        return [f"文件名不符合“学号-姓名-专题X.docx”规则（实际：{name}）"]
-    return []
-
-
-def _normalize_code_text(text: str) -> str:
-    """统一换行、去行尾空白、去全部空白、归一常见全角标点。"""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = "\n".join(line.rstrip() for line in text.split("\n")).strip()
-    text = text.translate(_FULLWIDTH_TRANSLATION)
-    return re.sub(r"\s+", "", text)
-
-def _check_code_consistency(snippets: list[CodeSnippet], source: str) -> list[str]:
-    """把报告中的代码片段与源码文本做**宽松**一致性比对。
-
-    口径：
-    - 统一换行、去行尾空白、去首尾空行；
-    - 去掉全部空白，并归一常见全角标点；
-    - 规范化后的片段是源码文本的子串即通过。
-    - 仅空白/标点差异视为通过，不记消息；确实对不上才记一条。
-
-    局限（有意接受）：宽松口径可能放过“只差空白或全角标点”的真实错误。
-    """
-    if not snippets:
-        return []
-    normalized_source = _normalize_code_text(source)
-    labels = [
-        _marker_label(snippet.filename, snippet.start_index) for snippet in snippets
-    ]
-    duplicated = {label for label in labels if labels.count(label) > 1}
-    messages: list[str] = []
-    for position, snippet in enumerate(snippets, start=1):
-        normalized = _normalize_code_text(snippet.text)
-        if not normalized:
-            continue
-        if normalized not in normalized_source:
-            label = labels[position - 1]
-            if label in duplicated:
-                # 同一正文条目里有多个片段（表格内常见）时补片段序号，避免消息重名。
-                label = f"{label}（第 {position} 个代码片段）"
-            messages.append(f"代码片段与源码不一致：{label}")
-    return messages
-
-def _resolve_paths(doc_id: int, code_id: int) -> _ResolvedInputs:
-    """取 doc/code 记录，返回路径与配对所需字段。
+def _resolve_doc_path(doc_id: int) -> str:
+    """取文档记录里的路径。
 
     内部自建 ``SessionLocal`` 并负责关闭；查不到时抛 ``ValueError``，
     由 ``doc_parsing`` 统一降级。
@@ -1323,16 +1044,7 @@ def _resolve_paths(doc_id: int, code_id: int) -> _ResolvedInputs:
     db = SessionLocal()
     try:
         document = marking_service.get_document(db, doc_id)
-        code = marking_service.get_code(db, code_id)
-        return _ResolvedInputs(
-            doc_path=str(document.word_doc),
-            doc_file_name=str(document.file_name or ""),
-            code_path=str(code.source_code),
-            doc_user_id=str(document.user_id),
-            doc_topic_id=int(document.topic_id),
-            code_user_id=str(code.user_id),
-            code_topic_id=int(code.topic_id),
-        )
+        return str(document.word_doc)
     finally:
         db.close()
 
@@ -1361,17 +1073,12 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
             "full_text": str,          # 正文全部文本；加载失败为 ""
             "word_parsing_return": {
                 RuleTypeEnum.FORMAT_ERROR: {
-                    "count": int,                        # = 各子项 count 之和
-                    DocFormatCheck.FILE_NAMING: {"count": int, "messages": list[str]},
+                    "count": int,                        # = 有错误的子项个数（种类）
+                    DocFormatCheck.FILE_NAMING: {"count": 0, "messages": []},
                     DocFormatCheck.LINE_SPACING: {"count": int, "messages": list[str]},
                     DocFormatCheck.PAGE_NUMBER_FORMAT: {"count": int, "messages": list[str]},
                 },
                 RuleTypeEnum.CHAPTER_MISSING: {"count": int, "messages": list[str]},
-                RuleTypeEnum.REPORT_CODE_MATCH: {
-                    "count": int,
-                    "messages": list[str],
-                    "checked": bool,     # 是否真的与源码比对过
-                },
                 "contents": {                            # 章节名 → 文本（str）
                     "5 总结": "...",
                     "chapter_none_附录": "none",          # 缺失或只有标题、没有正文
@@ -1384,29 +1091,25 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
     - 顶层只有 ``full_text`` 与 ``word_parsing_return`` 两个键；``full_text`` 恒在。
     - 规则项平铺在 ``word_parsing_return`` 里，键直接用枚举成员；枚举继承 ``str``，
       JSON 序列化后就是 ``format_error`` 等小写字符串，按枚举或字符串查找均可。
-    - 叶子规则项的 ``count`` 恒等于 ``len(messages)``；聚合项 ``format_error`` 只给
-      ``count``。``contents`` 与 ``document_no_result`` 恒在。
-    - ``format_error.count`` 是派生值，恒等于 ``DocFormatCheck`` 各子项之和。
+    - 叶子规则项的 ``count`` 恒等于 ``len(messages)``（该类错误的出现次数）；
+      聚合项 ``format_error.count`` 是有错误的子项个数（错误种类），不是消息总数。
+      ``chapter_missing.count`` 是缺失章节数（每章一种）。``document_no_result`` 是
+      基础设施失败的消息条数，不属于学生错误。
     - ``contents`` 是 ``dict[str, str]``（章节名 → 该章文本，段间 ``\n``）；六个必需
       章节键总在：没定位到、或定位到但除标题外没有正文的，补
       ``"chapter_none_章节名": "none"``。同名章节重复出现时按顺序用 ``\n`` 续接。
+      代码标记行与模板占位行静默剔除，代码内容本身保留。
     - ``full_text``：正文全部文本（段落与表格按文档顺序，表格保留行结构），
-      保留代码内容与行首缩进，只过滤空行、代码哨兵行与模板占位行；加载失败时为 ``""``。
-    - **任何异常都不外抛**：加载/配对/阶段失败 → ``document_no_result``；
+      保留代码内容与行首缩进，只过滤空行、代码标记行与模板占位行；加载失败时为 ``""``。
+    - **任何异常都不外抛**：加载/阶段失败 → ``document_no_result``；
       学生问题 → 对应规则项的 ``count``。
     - 加载失败时 ``contents`` 只剩六个 ``chapter_none_*``、``full_text`` 为 ``""``、
       各规则项 count 为 0、``document_no_result.count=1``。
-    - ``doc.user_id`` / ``topic_id`` 与 ``code`` 不一致：``document_no_result`` 记一条；
-      消息不回显 ``user_id``（本系统里它就是登录密码）。``contents`` 仍返回，
-      跳过一致性比对（``checked`` 为 False），但文档自身的哨兵问题（未找到标记、
-      片段为空等）照常记进 ``report_code_match``。
-    - ``report_code_match.checked`` 只有真正与源码比对过才是 True；配对失败、源码读不到、
-      该阶段异常都是 False。``count=0`` 时看它区分“全对”与“没比”。
+    - 不做代码校验：``code_id`` 仅保留形参兼容调用方，不读取 Code 记录，也不比对源码；
+      ``report_code_match`` 规则项不再产出。
+    - 不做文件名校验：``DocFormatCheck.FILE_NAMING`` 键恒为 ``count=0, messages=[]``。
     - 各检查阶段独立降级：某阶段异常只往 ``document_no_result`` 记一条带阶段名的消息，
-      其余阶段的结果照常返回。
-    - 文件名校验：上传原名需符合 ``8–12 位学号-姓名-专题X…docx``，只校验格式，
-      不比较上传账号；历史记录没有保存原名（``file_name`` 为 NULL）时无法校验，
-      ``count=0``。页码校验真跑（页脚 PAGE 域 + Times New Roman + 小五 9 磅 + 靠右），
+      其余阶段的结果照常返回。页码校验真跑（页脚 PAGE 域 + Times New Roman + 小五 9 磅 + 靠右），
       同一有效页脚最多三条消息，全文没有页脚记一条。
     """
     result: dict = {
@@ -1415,7 +1118,6 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
             **{check: {"count": 0, "messages": []} for check in DocFormatCheck},
         },
         RuleTypeEnum.CHAPTER_MISSING: {"count": 0, "messages": []},
-        RuleTypeEnum.REPORT_CODE_MATCH: {"count": 0, "messages": [], "checked": False},
         "contents": {},
         "document_no_result": {"count": 0, "messages": []},
     }
@@ -1425,46 +1127,22 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
     no_result = result["document_no_result"]
 
     try:
-        resolved = _resolve_paths(doc_id, code_id)
+        doc_path = _resolve_doc_path(doc_id)
     except Exception as exc:
         no_result["count"] = 1
-        no_result["messages"].append(f"读取文档/源码记录失败：{exc}")
+        no_result["messages"].append(f"读取文档记录失败：{exc}")
         contents.update(_missing_contents())
         return _answer(result, "")
 
     try:
-        document = _load_document(resolved.doc_path)
+        document = _load_document(doc_path)
     except Exception as exc:
         no_result["count"] = 1
         no_result["messages"].append(f"加载 Word 文档失败：{exc}")
         contents.update(_missing_contents())
         return _answer(result, "")
 
-    source: str | None = None
-    try:
-        source = _read_source(resolved.code_path)
-    except Exception as exc:
-        no_result["count"] += 1
-        no_result["messages"].append(f"读取源码文件失败：{exc}")
-
-    pairable = True
-    if (
-        resolved.doc_user_id != resolved.code_user_id
-        or resolved.doc_topic_id != resolved.code_topic_id
-    ):
-        pairable = False
-        no_result["count"] += 1
-        no_result["messages"].append(
-            "文档与源码不匹配：上传账号或专题不一致"
-            f"（文档 topic_id={resolved.doc_topic_id}，"
-            f"源码 topic_id={resolved.code_topic_id}）"
-        )
-
     blocks: list[ChapterBlock] = []
-    snippets: list[CodeSnippet] = []
-    marker_indices: set[int] = set()
-    code_issues: list[str] = []
-
     blocks_ok = True
     try:
         blocks = _locate_chapters(document)
@@ -1473,12 +1151,7 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
         _record_failure(no_result, "章节定位", exc)
 
     try:
-        snippets, code_issues, marker_indices = _extract_code_snippets(document, blocks)
-    except Exception as exc:
-        _record_failure(no_result, "代码标记提取", exc)
-
-    try:
-        contents.update(_extract_content(blocks, snippets, marker_indices))
+        contents.update(_extract_content(blocks))
     except Exception as exc:
         _record_failure(no_result, "内容抽取", exc)
         contents.update(_missing_contents())
@@ -1497,7 +1170,7 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
         }
 
     try:
-        line_spacing = _check_line_spacing(document, snippets, marker_indices)
+        line_spacing = _check_line_spacing(document)
         format_error[DocFormatCheck.LINE_SPACING] = {
             "count": len(line_spacing),
             "messages": line_spacing,
@@ -1514,29 +1187,8 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
     except Exception as exc:
         _record_failure(no_result, "页码校验", exc)
 
-    try:
-        filename = _check_filename(resolved.doc_file_name)
-        format_error[DocFormatCheck.FILE_NAMING] = {
-            "count": len(filename),
-            "messages": filename,
-        }
-    except Exception as exc:
-        _record_failure(no_result, "文件名校验", exc)
-
-    try:
-        code_messages = list(code_issues)
-        if pairable and source is not None:
-            code_messages.extend(_check_code_consistency(snippets, source))
-        result[RuleTypeEnum.REPORT_CODE_MATCH] = {
-            "count": len(code_messages),
-            "messages": code_messages,
-            "checked": pairable and source is not None,
-        }
-    except Exception as exc:
-        _record_failure(no_result, "代码一致性校验", exc)
-
     format_error["count"] = sum(
-        format_error[check]["count"] for check in DocFormatCheck
+        1 for check in DocFormatCheck if format_error[check]["count"] > 0
     )
     return _answer(result, full_text)
 

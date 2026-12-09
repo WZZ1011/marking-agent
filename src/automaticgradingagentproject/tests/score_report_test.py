@@ -5,7 +5,11 @@ from automaticgradingagentproject.core.enums.format_error_enum import DocFormatC
 from automaticgradingagentproject.core.enums.meaning_grade_enum import MeaningGradeEnum
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.llm_invoke import build_comment_prompt
-from automaticgradingagentproject.core.score import score_, score_report
+from automaticgradingagentproject.core.score import (
+    _floored_final_score,
+    score_,
+    score_report,
+)
 from automaticgradingagentproject.services import agent_service
 
 WEIGHTS = {
@@ -87,10 +91,11 @@ def test_score_report_matches_score_and_records_entries():
     report = score_report(WEIGHTS, 100, word, ast, sandbox, meaning)
 
     assert report["final_score"] == score_(WEIGHTS, 100, word, ast, sandbox, meaning)
-    assert report["final_score"] == 72.5
-    assert report["final_score_text"] == "72.5"
-    assert report["total_deduction"] == 27.5
-    assert report["total_deduction_text"] == "27.5"
+    assert report["final_score"] == 72
+    assert report["final_score_text"] == "72"
+    assert report["total_deduction"] == 28
+    assert report["total_deduction_text"] == "28"
+    assert report["total_score"] - report["total_deduction"] == report["final_score"]
 
     assert [entry["rule"] for entry in report["entries"]] == [
         rule.value for rule in RuleTypeEnum
@@ -124,6 +129,60 @@ def test_score_report_matches_score_and_records_entries():
     assert entries["meaning_analysis"]["status"] == "deducted"
     assert entries["meaning_analysis"]["grade"] == "B"
     assert entries["meaning_analysis"]["applied"] == 1
+
+
+@pytest.mark.parametrize(
+    ("total_score", "deduction", "expected"),
+    [
+        (100, 0, 100),                   # 无扣分
+        (100, 10, 90),                   # 整数扣分
+        (100, 10.000000000000002, 90),   # 89.99999999999999 的漂移
+        (100, 89.99999999999999, 10),
+        (100, 100, 0),                   # 扣满
+        (100, 150, 0),                   # 扣分超过总分
+        (100, -1, 100),                  # 负扣分 clamp 到满分
+        (0, 0, 0),
+    ],
+)
+def test_floored_final_score(total_score, deduction, expected):
+    result = _floored_final_score(total_score, deduction)
+    assert result == expected
+    assert isinstance(result, int)
+
+
+def test_score_report_floors_float_drift_to_integer():
+    word = {
+        RuleTypeEnum.FORMAT_ERROR: {"count": 1, "messages": []},
+        RuleTypeEnum.CHAPTER_MISSING: {
+            "count": 2,
+            "missing": ["功能与设计", "总结"],
+            "messages": [],
+        },
+        RuleTypeEnum.REPORT_CODE_MATCH: {
+            "count": 1,
+            "checked": True,
+            "messages": [],
+        },
+    }
+    sandbox = {
+        "running_no_result": {"count": 1, "error_message": []},
+    }
+    meaning = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "count": 1,
+            MeaningGradeEnum.B.value: {"count": 1},
+        },
+    }
+
+    report = score_report(WEIGHTS, 84, word, {}, sandbox, meaning)
+
+    # 逐项累加为 35.00000000000001，84 - 该值 = 48.99999999999999；
+    # 没有 epsilon 时 floor 会得到 48。
+    assert report["final_score"] == 49
+    assert report["final_score_text"] == "49"
+    assert report["total_deduction"] == 35
+    assert report["total_deduction_text"] == "35"
+    assert report["total_score"] - report["total_deduction"] == report["final_score"]
 
 
 def test_score_report_marks_unreported_modules_unavailable():
@@ -209,8 +268,8 @@ def test_build_comment_prompt_uses_report_and_hides_contents():
         word, ast, sandbox, meaning, report["final_score"], report
     )
 
-    assert "最终得分：72.5" in prompt
-    assert "扣分合计：27.5" in prompt
+    assert "最终得分：72" in prompt
+    assert "扣分合计：28" in prompt
     assert "格式错误：扣 6.67 分" in prompt
     assert "未参与评分" in prompt
     assert "不得自行计算" in prompt

@@ -16,8 +16,7 @@ wheels/
 
 
 *.db
-*.db.bak
-*.db.bak.20261113181432
+app.db.bak-*
 # promote
 context/
 
@@ -29,4 +28,8 @@ notes/
 
 CLAUDE.md
 app.db.bak.*
+app.db.bak
 problems/
+
+marking-agent相关文档/
+reqs/

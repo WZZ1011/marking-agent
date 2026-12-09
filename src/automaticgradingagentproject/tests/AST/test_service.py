@@ -28,7 +28,7 @@ def test_configured_rules_follow_submission_topic(tmp_path, monkeypatch):
         Rule.__table__.create(engine)
         with Session(engine) as db:
             for i, topic in enumerate([82, 19], start=1):
-                db.add(Code(id=i, source_code=str(path.resolve()), content_hash=str(i), user_id="test", topic_id=topic))
+                db.add(Code(id=i, source_code=str(path.resolve()), content_hash=str(i), student_id="test", topic_id=topic))
             for name in [R.TOPIC1_NO_STD_SORT.name, R.TOPIC1_NO_STD_SORT.value, "format_error"]:
                 db.add(Rule(name=name, weight=1, topic_id=82))
             db.add(Code(id=4, source_code=str(c_path), content_hash="c", user_id="test", topic_id=81))
@@ -37,7 +37,7 @@ def test_configured_rules_follow_submission_topic(tmp_path, monkeypatch):
             for topic, fixture, rule in [(91, "topic2.cpp", R.TOPIC2_REQUIRE_AVL_NODE_STRUCT),
                                          (67, "topic3.cpp", R.TOPIC3_REQUIRE_SELF_DIJKSTRA)]:
                 db.add(Code(id=topic, source_code=str(path.with_name(fixture).resolve()),
-                            content_hash=fixture, user_id="test", topic_id=topic))
+                            content_hash=fixture, student_id="test", topic_id=topic))
                 db.add(Rule(name=rule.value, weight=1, topic_id=topic))
             db.commit()
         assert AST_validation(1) == {"ast_error": {"count": 0, R.TOPIC1_NO_STD_SORT.value: {"count": 0}}}

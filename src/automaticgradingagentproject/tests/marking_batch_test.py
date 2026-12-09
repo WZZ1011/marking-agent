@@ -72,7 +72,7 @@ async def test_marking_batch_normal():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
 
     }
@@ -90,6 +90,17 @@ async def test_marking_batch_normal():
                          "error_count":0}
         assert g.ainvoke.await_count == 2
         assert repo.update.call_count == 2
+        update_calls = {
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
+        }
+        expected_success = {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
+        assert update_calls == {1: expected_success, 2: expected_success}
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
@@ -126,7 +137,7 @@ async def test_marking_batch_one_error():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
     }
 
@@ -155,18 +166,82 @@ async def test_marking_batch_one_error():
         # Assert
         assert result == {"ok": "批阅完成", "error_count": 1}
         assert g.ainvoke.await_count == 2
-        assert repo.update.call_count == 1
+        assert repo.update.call_count == 2
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
         db.rollback.assert_not_called()
 
-        # 失败条目不写库，保持空评语，便于下次重试
+        # 成功项写评语并清空失败原因；失败项只写原因，comment 保持为空便于重试
         update_calls = {
-            call.args[0]: call.kwargs["comment"]
-            for call in repo.update.call_args_list
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
         }
-        assert update_calls == {1: "1_很好"}
+        assert update_calls[1] == {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
+        assert "comment" not in update_calls[2]
+        assert "图节点爆炸了" in update_calls[2]["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_marking_batch_retry_clears_error_message():
+    db = MagicMock()
+    basics = [{
+        "id": 1,
+        "student_name": "test_student_name_1",
+        "student_id": "test_student_id_1",
+        "doc_id": 1,
+        "code_id": 1,
+        "topic_id": 1,
+    }]
+    fake_graph_result = {
+        "basic": {"id": 1},
+        "teacher_config": {},
+        "word_parsing_return": {},
+        "ast_validation_return": {},
+        "sandbox_validation_return": {},
+        "output": {"score": 80},
+        "llm_comment": "1_很好",
+    }
+
+    with patch(
+        "automaticgradingagentproject.services.agent_service.get_basic",
+        return_value=basics,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.get_teacher_config",
+        return_value=TEACHER_CONFIG,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.graph",
+        autospec=True,
+    ) as g, patch(
+        "automaticgradingagentproject.services.agent_service.LLMCommentDao",
+        autospec=True,
+    ) as Dao:
+        # 第一次失败，第二次重试成功
+        g.ainvoke = AsyncMock(
+            side_effect=[RuntimeError("LLM 超时"), fake_graph_result]
+        )
+        repo = Dao.return_value
+
+        first = await marking_batch(db, 1)
+        assert first == {"ok": "批阅完成", "error_count": 1}
+        assert repo.update.call_args.kwargs["error_message"] == "RuntimeError: LLM 超时"
+        assert "comment" not in repo.update.call_args.kwargs
+
+        repo.update.reset_mock()
+        second = await marking_batch(db, 1)
+        assert second == {"ok": "批阅完成", "error_count": 0}
+        assert repo.update.call_args.kwargs == {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
 
 
 @pytest.mark.asyncio
@@ -199,14 +274,14 @@ def test_get_marking_result_serializes():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
@@ -217,7 +292,8 @@ def test_get_marking_result_serializes():
                 ),
                 LLMComment(
                     student_name="学生B", student_id="2", document_id=2,
-                    code_id=2, topic_id=1, comment="评语B",
+                    code_id=2, topic_id=1, comment="",
+                    error_message="RuntimeError: LLM 超时",
                 ),
                 LLMComment(
                     student_name="学生C", student_id="3", document_id=3,
@@ -232,7 +308,13 @@ def test_get_marking_result_serializes():
             assert data["total"] == 2
 
             response = GetMarkingResultsResponse(**data)
-            assert [item.llm_comment for item in response.items] == ["评语A", "评语B"]
+            assert [item.llm_comment for item in response.items] == ["评语A", ""]
+            assert [item.error_message for item in response.items] == [
+                None, "RuntimeError: LLM 超时",
+            ]
+            assert [item.score for item in response.items] == [None, None]
+            assert [item.ai_comment for item in response.items] == [None, None]
+            assert [item.ai_score for item in response.items] == [None, None]
 
             assert get_marking_result(db, 1, 20)["total"] == 3
     finally:
@@ -252,6 +334,13 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
         return "测试评语"
 
     monkeypatch.setattr(agent_service, "llm_comment_", fake_llm_comment)
+    # 文档解析会自建 SessionLocal / 读真实文件，这里用固定结果隔离外部依赖；
+    # contents 为空时语义分析直接返回 error_message，不会发起网络调用。
+    monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {"full_text": "", "word_parsing_return": {}},
+    )
 
     try:
         with Session(engine) as db:
@@ -285,14 +374,14 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
                 id=1,
                 word_doc="batch-integration.docx",
                 content_hash="batch-integration-doc",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(Code(
                 id=1,
                 source_code=str(fixture),
                 content_hash="batch-integration",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(LLMComment(
@@ -322,7 +411,12 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
             pending = db.get(LLMComment, 1)
             already = db.get(LLMComment, 2)
             assert pending is not None and pending.comment == "测试评语"
+            assert pending.score is not None
+            assert pending.ai_comment == "测试评语"
+            assert pending.ai_score == pending.score
             assert already is not None and already.comment == "已有评语"
+            assert already.ai_comment is None
+            assert already.ai_score is None
     finally:
         engine.dispose()
 
@@ -339,14 +433,14 @@ def test_get_basic_filters_pending_and_topic():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
@@ -564,6 +658,14 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     monkeypatch.setattr(agent_service, "llm_meaning_analysis", fake_meaning)
     monkeypatch.setattr(agent_service, "llm_comment_", fake_comment)
     monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {
+            "full_text": "5 总结\n这是总结",
+            "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        },
+    )
+    monkeypatch.setattr(
         agent_service, "AST_validation", lambda code_id: {"ast_error": {"count": 0}}
     )
     monkeypatch.setattr(
@@ -574,7 +676,7 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     state = {
         "basic": {"id": 1, "doc_id": 1, "code_id": 1, "topic_id": 1},
         "teacher_config": TEACHER_CONFIG,
-        "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
         "meaning_validation_return": {},

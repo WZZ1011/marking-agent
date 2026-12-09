@@ -1,3 +1,4 @@
+from automaticgradingagentproject.models.import_issue import ImportIssue
 from automaticgradingagentproject.models.marking import (
     Code,
     Document,
@@ -5,4 +6,5 @@ from automaticgradingagentproject.models.marking import (
     Rule,
     Topic,
 )
-from automaticgradingagentproject.models.user import User  #必须import，否则检测不到
+from automaticgradingagentproject.models.student import Student
+from automaticgradingagentproject.models.teacher import Teacher

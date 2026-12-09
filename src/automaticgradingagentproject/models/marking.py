@@ -2,6 +2,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     Index,
     Integer,
     String,
@@ -27,11 +28,11 @@ class Document(Base):
     word_doc = Column(Text,nullable=False)
     file_name = Column(String(255), nullable=True)  # 上传时的原始文件名；历史行为 NULL
     content_hash = Column(String(64), unique=True, nullable=False)  # 去重靠 hash
-    user_id = Column(String, index=True,nullable=False)
+    student_id = Column(String, index=True,nullable=False)
     topic_id = Column(Integer,index=True,nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     __table_args__ = (
-        Index('idx_document_user_topic', 'user_id', 'topic_id'),
+        Index('idx_document_student_topic', 'student_id', 'topic_id'),
     )
 
 class Code(Base):
@@ -41,11 +42,11 @@ class Code(Base):
     source_code = Column(Text,nullable=False)
     file_name = Column(String(255), nullable=True)  # 上传时的原始文件名；历史行为 NULL
     content_hash = Column(String(64), unique=True, nullable=False)  # 去重靠 hash
-    user_id = Column(String, index=True, nullable=False)
+    student_id = Column(String, index=True, nullable=False)
     topic_id =Column(Integer,index=True,nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     __table_args__ = (
-        Index('idx_code_user_topic', 'user_id', 'topic_id'),
+        Index('idx_code_student_topic', 'student_id', 'topic_id'),
     )
 
 class Topic(Base):
@@ -86,6 +87,13 @@ class LLMComment(Base):
     code_id=Column(Integer,nullable=False)
     topic_id=Column(Integer,nullable=False)
     comment=Column(String,nullable=False)
+    # 最近一次一键批阅的失败原因；comment 保持空以便下次重试。
+    error_message=Column(Text,nullable=True)
+    # 当前生效分数（AI 或老师修改后）；NULL 表示历史数据/尚未批阅。
+    score=Column(Float,nullable=True)
+    # 最后一次成功 AI 批阅的快照，供老师改完后回退。
+    ai_score=Column(Float,nullable=True)
+    ai_comment=Column(Text,nullable=True)
 
     @property
     def llm_comment(self) -> str:

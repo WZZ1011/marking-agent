@@ -1,7 +1,12 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from automaticgradingagentproject.core.enums.import_issue_enum import (
+    ImportIssueCategoryEnum,
+    ImportIssueReasonEnum,
+)
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 
 
@@ -60,6 +65,7 @@ class InsertTopicRuleResponse(BaseModel):
 class UploadResponse(BaseModel):
     doc_id: int
     code_id: int
+    overwritten: bool = Field(False, description="是否覆盖了该生该专题的既有作业")
 
 class DeleteTopicRuleResponse(BaseModel):
     ok:str = Field(..., description="是否被成功删除")
@@ -116,8 +122,8 @@ class DeleteTopicResponse(BaseModel):
 class GetDocResponse(BaseModel):
     id:int
     file_name: str | None = Field(None, description="上传时的原始文件名")
-    user_id:str
-    student_name: str | None = Field(None, description="上传者姓名（按学号查 User）")
+    student_id:str
+    student_name: str | None = Field(None, description="学生姓名（按学号查 Student）")
     topic_id:int
     created_at: datetime | None = None
 
@@ -131,8 +137,8 @@ class GetDocResponse(BaseModel):
 class GetCodeResponse(BaseModel):
      id:int
      file_name: str | None = Field(None, description="上传时的原始文件名")
-     user_id:str
-     student_name: str | None = Field(None, description="上传者姓名（按学号查 User）")
+     student_id:str
+     student_name: str | None = Field(None, description="学生姓名（按学号查 Student）")
      topic_id:int
      created_at: datetime | None = None
 
@@ -175,6 +181,10 @@ class MarkingResult(BaseModel):
     code_id: int=Field(...,description="源代码ID")
     topic_id: int=Field(...,description="专题ID")
     llm_comment: str=Field(...,description="LLM评价")
+    score: float | None = Field(None, description="当前生效分数；历史数据可能为空")
+    ai_comment: str | None = Field(None, description="最后一次 AI 批阅的评语快照")
+    ai_score: float | None = Field(None, description="最后一次 AI 批阅的分数快照")
+    error_message: str | None = Field(None, description="最近一次批阅失败原因；为空表示没有失败记录")
     model_config = ConfigDict(from_attributes=True)
 class OneClickMarkingResponse(BaseModel):
     ok:str = Field(...,description="批阅完成与否")
@@ -182,6 +192,31 @@ class OneClickMarkingResponse(BaseModel):
 
 class OneClickMarkingRequest(BaseModel):
     topic_id: int = Field(..., ge=1, description="要批阅的专题ID")
+    force: bool = Field(
+        False, description="先回滚该专题所有批阅结果，再重新批阅全部学生"
+    )
+
+class MarkingSingleRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    model_config = ConfigDict(extra="forbid")
+
+class MarkingSingleResponse(BaseModel):
+    id: int
+    ok: str = Field(..., description="批阅完成与否")
+    error_count: int = Field(..., description="本次重试失败次数（0 或 1）")
+    score: float | None = Field(None, description="本次批阅分数")
+    llm_comment: str = Field("", description="本次批阅评语")
+    error_message: str | None = Field(None, description="失败原因")
+
+class UpdateMarkingResultRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    score: float | None = Field(None, ge=0, allow_inf_nan=False)
+    comment: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+class RestoreAIResultRequest(BaseModel):
+    id: int = Field(..., ge=1, description="llm_comment.id")
+    model_config = ConfigDict(extra="forbid")
 
 class GetMarkingResultsResponse(BaseModel):
     total:int = Field(...,description="总数量")
@@ -189,3 +224,52 @@ class GetMarkingResultsResponse(BaseModel):
     size:int = Field(...,description="每页数量")
     items:list[MarkingResult] = Field(default_factory=list,description="批阅结果列表")
     model_config = ConfigDict(from_attributes=True)
+
+
+class UploadBatchItem(BaseModel):
+    student_id: str = Field("", description="学号（无法识别时为空）")
+    student_name: str = Field("", description="学生姓名（无法识别时为空）")
+    status: Literal["imported", "skipped", "failed"] = Field(..., description="导入结果")
+    reason: str | None = Field(None, description="人类可读的跳过/失败原因或备注")
+    category: ImportIssueCategoryEnum | None = Field(
+        None, description="问题类别 A/B/C/D；无问题时为空"
+    )
+    reason_code: ImportIssueReasonEnum | None = Field(
+        None, description="问题原因枚举码；无问题时为空"
+    )
+    doc_id: int | None = Field(None, description="报告ID")
+    code_id: int | None = Field(None, description="源代码ID")
+
+
+class UploadBatchResponse(BaseModel):
+    total: int = Field(..., description="学生单元总数")
+    imported: int = Field(..., description="成功导入数量")
+    skipped: int = Field(..., description="跳过数量")
+    failed: int = Field(..., description="失败数量")
+    issue_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="本批按类别 A/B/C/D 汇总的问题处理次数",
+    )
+    items: list[UploadBatchItem] = Field(default_factory=list, description="逐学生结果")
+
+
+class ImportIssueOut(BaseModel):
+    id: int
+    topic_id: int
+    category: ImportIssueCategoryEnum
+    reason_code: ImportIssueReasonEnum
+    student_id: str | None = None
+    student_name: str | None = None
+    source_name: str
+    message: str
+    first_seen_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    resolved_at: datetime | None = None
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ImportIssueListResponse(BaseModel):
+    total: int = Field(..., description="问题总数")
+    page: int = Field(..., description="当前页码")
+    size: int = Field(..., description="每页数量")
+    items: list[ImportIssueOut] = Field(default_factory=list, description="问题列表")

@@ -31,5 +31,14 @@ app.db.bak.*
 app.db.bak
 problems/
 
-marking-agent相关文档/
-reqs/
+marking-agent相关文档
+/reqs
+submodule_problems/
+.codex/
+.archify/
+
+.idea/
+
+.superpowers/
+
+run.bat

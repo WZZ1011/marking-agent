@@ -159,7 +159,14 @@ def insert_rule(insert_rule_request: markingschemas.InsertTopicRuleRequest,
     description = insert_rule_request.description
     weight = insert_rule_request.weight
     topic_id = insert_rule_request.topic_id
-    return marking_service.insert_topic_rule(name, description, weight, topic_id, db)
+    try:
+        return marking_service.insert_topic_rule(
+            name, description, weight, topic_id, db
+        )
+    except TopicNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @marking_router.get("/rule_types", response_model=markingschemas.RuleTypeListResponse)

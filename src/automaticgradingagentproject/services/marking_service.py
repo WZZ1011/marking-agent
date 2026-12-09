@@ -26,11 +26,13 @@ from automaticgradingagentproject.core.hash import _sha256
 from automaticgradingagentproject.core.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     RULE_TYPE_META,
+    SCORING_RULE_TYPES,
     SYSTEM_RULE_NAMES,
     normalize_rule_type,
     validate_rule_weights,
 )
 from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
+from automaticgradingagentproject.core.score import GUARANTEED_SCORE
 from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
 from automaticgradingagentproject.models import marking
 from automaticgradingagentproject.models.import_issue import ImportIssue
@@ -637,6 +639,8 @@ def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|N
     Returns:
         topic.id(int): 创建的专题的id
     """
+    if total_score is None or total_score <= GUARANTEED_SCORE:
+        raise ValueError(f"专题总分必须大于保底分 {GUARANTEED_SCORE}")
     topic_repo = markingdao.TopicDao(db)
     topic = marking.Topic(
         name=name,
@@ -647,7 +651,7 @@ def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|N
         # add() 会 flush，因此可以拿到自增 id，并在同一事务里生成 6 行固定规则。
         topic = topic_repo.add(topic)
         rule_repo = markingdao.RuleDao(db)
-        for rule_type in RuleTypeEnum:
+        for rule_type in SCORING_RULE_TYPES:
             rule_repo.add(
                 marking.Rule(
                     name=rule_type.value,
@@ -723,6 +727,9 @@ def update_topic(db:Session, topic_id: int, **fields) -> marking.Topic:
     Returns:
         marking.Topic: 返回整个专题对象
     """
+    total_score = fields.get("total_score")
+    if total_score is not None and total_score <= GUARANTEED_SCORE:
+        raise ValueError(f"专题总分必须大于保底分 {GUARANTEED_SCORE}")
     topic_repo = markingdao.TopicDao(db)
     topic = topic_repo.update(topic_id, **fields)
     if topic is None:

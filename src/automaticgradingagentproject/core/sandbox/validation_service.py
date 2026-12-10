@@ -38,9 +38,9 @@ def _read_source(path_text: str) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _error_report(message: str) -> dict:
+def _error_report(message: str, have_testcase: bool) -> dict:
     """把门面层的失败降级成一份不可评分的报告。"""
-    return build_report([], [], None, [message])
+    return build_report([], [], None, [message], have_testcase)
 
 
 def _make_backend(config: SandboxConfig) -> SandboxBackend:
@@ -50,7 +50,7 @@ def _make_backend(config: SandboxConfig) -> SandboxBackend:
 
 def sandbox_runing_validation(
     code_id: int,
-    test_cases: list[str],
+    test_cases: list[str] | None,
     expected_outcome: list[str] | None,
 ) -> dict:
     """按 code_id 取源码并跑沙箱验证。
@@ -59,50 +59,55 @@ def sandbox_runing_validation(
 
     Args:
         code_id: 源码记录 id。
-        test_cases: 每个用例的标准输入（原样作为程序 stdin）。
+        test_cases: 每个用例的标准输入（原样作为程序 stdin）；允许为 None
+            （等同空列表，此时报告里不出现 running_result_error）。
         expected_outcome: 与 test_cases 对齐的期望输出；允许为 None。
 
     Returns:
         report.build_report 的嵌套 dict。**任何异常都不外抛**：
         源码/配置/基础设施问题都会变成 error_message，报告仍可按固定 key 读取。
     """
+    if test_cases is None:
+        test_cases = []
+    have_testcase = bool(test_cases)
+
     try:
         session = SessionLocal()
     except Exception as exc:  # 连会话都建不出来时也只能降级
-        return _error_report(f"无法创建数据库会话：{exc}")
+        return _error_report(f"无法创建数据库会话：{exc}", have_testcase)
 
     try:
         try:
             code = marking_service.get_code(session, code_id)
         except ValueError as exc:
-            return _error_report(f"无法读取源码：{exc}")
+            return _error_report(f"无法读取源码：{exc}", have_testcase)
         except Exception as exc:
-            return _error_report(f"查询源码失败：{exc}")
+            return _error_report(f"查询源码失败：{exc}", have_testcase)
 
         source_path = code.source_code
         try:
             source = _read_source(source_path)
         except FileNotFoundError:
-            return _error_report(f"源码文件不存在：{source_path}")
+            return _error_report(f"源码文件不存在：{source_path}", have_testcase)
         except OSError as exc:
-            return _error_report(f"读取源码失败：{exc}")
+            return _error_report(f"读取源码失败：{exc}", have_testcase)
         except Exception as exc:
-            return _error_report(f"读取源码失败：{exc}")
+            return _error_report(f"读取源码失败：{exc}", have_testcase)
 
         try:
             config = SandboxConfig.from_env()
         except Exception as exc:
-            return _error_report(f"沙箱配置不可用：{exc}")
+            return _error_report(f"沙箱配置不可用：{exc}", have_testcase)
 
         try:
             backend = _make_backend(config)
         except Exception as exc:
-            return _error_report(f"沙箱后端初始化失败：{exc}")
+            return _error_report(f"沙箱后端初始化失败：{exc}", have_testcase)
 
         try:
             return sandbox_run_validation(source, test_cases, expected_outcome, backend)
         except Exception as exc:
             # 引擎只应抛出编程错误；门面对外仍然承诺不抛
-            return _error_report(f"沙箱验证失败：{exc}")
+            return _error_report(f"沙箱验证失败：{exc}", have_testcase)
     finally:
         session.close()

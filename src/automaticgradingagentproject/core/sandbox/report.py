@@ -32,10 +32,13 @@ def build_report(
     expected_outcome: list[str],
     compile_result: CompileResult | None,
     errors: list[str],
+    have_testcase: bool,
 ) -> dict:
     """拼出最终返回结构。形状是契约，少一个 key 下游就 KeyError：
 
+        have_testcase=True（有测试用例）:
         {
+            "have_testcase": True,
             "running_no_result": {
                 "count": 0,                         # int，恒为第一个 key
                 "compilation_error_message": None,  # list[str] 或 None，只要 GCC 原文
@@ -51,8 +54,23 @@ def build_report(
             },
         }
 
-    两个节点**恒在**，即使 count 为 0 也不删——下游按固定 key 取
-    pass_rate / differential_comparison，节点消失就是 KeyError。
+        have_testcase=False（没有测试用例）:
+        {
+            "have_testcase": False,
+            "running_no_result": {
+                "count": 0,                         # 无用例时只可能来自编译失败，记 1
+                "compilation_error_message": None,
+                "error_message": [],
+            },
+        }
+
+    have_testcase=False 时 running_result_error **整个不出现**——没有测试用例就没有
+    pass_rate / average_run_time / differential_comparison 可写。嵌套层级与 true 分支
+    完全一致，true 分支除顶层多一个 have_testcase 外与旧契约完全相同。
+
+    have_testcase=True 时两个节点**恒在**，即使 count 为 0 也不删——下游按固定 key 取
+    pass_rate / differential_comparison，节点消失就是 KeyError。False 分支下游
+    不得再按固定 key 取 running_result_error。
 
     count 的口径（单位是"事件"，不是"用例"）：
     - running_no_result.count：编译失败或编译阶段不可用（compile_result 为 None）
@@ -95,7 +113,7 @@ def build_report(
     pass_rate 会把它算作通过，但 count 仍归入 running_no_result。要消除这个
     不一致就得改 pass_rate 的旧值，所以这里只记录、不修正。
 
-    对空 cases 的处理原则是：照常产出完整 dict，不做特殊报错。
+    对空 cases 的处理原则是：照常产出当前分支的完整 dict，不做特殊报错。
     报"用例数量不一致"会把真实原因埋掉——只在 cases 非空时才做数量校验。
 
     长度不一致的**唯一**记录点就是这里（zip 按短的截断 + append 一条错误）：
@@ -166,16 +184,19 @@ def build_report(
     if error_message:
         no_result_count = 0
 
-    return {
+    report = {
+        "have_testcase": have_testcase,
         "running_no_result": {
             "count": no_result_count,
             "compilation_error_message": compilation_error_message,
             "error_message": error_message,
         },
-        "running_result_error": {
+    }
+    if have_testcase:
+        report["running_result_error"] = {
             "count": result_error_count,
             "pass_rate": pass_rate,
             "average_run_time": average_run_time,
             "differential_comparison": comparisons,
-        },
-    }
+        }
+    return report

@@ -81,7 +81,7 @@ def run_all(
 
 def sandbox_run_validation(
     source: str,
-    test_cases: list[str],
+    test_cases: list[str] | None,
     expected_outcome: list[str] | None,
     backend: SandboxBackend,
 ) -> dict:
@@ -93,6 +93,9 @@ def sandbox_run_validation(
 
     契约：
     - expected_outcome 允许为 None：入口负责归一成 []，下游 build_report 只收 list。
+    - test_cases 允许为 None：入口归一成 []。have_testcase 口径是 bool(test_cases)，
+      为 False 时报告里不出现 running_result_error，但编译仍照常执行
+      （编译错误仍要报给学生）。
     - 捕获 SandboxInfrastructureError → 记进 error_message，不冒泡。
       其余非预期异常**不吞**：它们属于编程错误，由 services 门面统一兜底
       （对外"任何异常降级进 error_message、不抛异常"的责任在门面层）。
@@ -100,8 +103,11 @@ def sandbox_run_validation(
       一个 backend 实例只服务一次提交，services 传进来后不得复用。
     - 正常路径与预期失败路径都返回完整 dict；非预期异常按上一条冒泡到门面。
     """
+    if test_cases is None:
+        test_cases = []
     if expected_outcome is None:
         expected_outcome = []
+    have_testcase = bool(test_cases)
 
     errors: list[str] = []
     try:
@@ -118,7 +124,9 @@ def sandbox_run_validation(
         )
         errors.extend(run_errors)
 
-        return build_report(cases, expected_outcome, compile_result, errors)
+        return build_report(
+            cases, expected_outcome, compile_result, errors, have_testcase
+        )
     finally:
         # 一个 backend 实例只服务一次提交；close 契约要求幂等且不抛。
         # 若第三方后端违约抛异常，也不能让它盖住真正的结果/异常。

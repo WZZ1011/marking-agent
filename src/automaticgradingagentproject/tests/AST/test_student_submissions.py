@@ -97,7 +97,7 @@ def test_real_submissions_through_database_entry(tmp_path, monkeypatch):
             ]:
                 session.add(Code(
                     id=code_id, source_code=str((FIXTURES / filename).resolve()),
-                    content_hash=filename, user_id="fixture", topic_id=topic_id,
+                    content_hash=filename, student_id="fixture", topic_id=topic_id,
                 ))
                 session.add_all(Rule(name=rule.value, weight=1, topic_id=topic_id) for rule in rules)
             session.commit()

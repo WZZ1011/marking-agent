@@ -7,6 +7,7 @@ from automaticgradingagentproject.core.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     validate_rule_weights,
 )
+from automaticgradingagentproject.core.score import GUARANTEED_SCORE
 from automaticgradingagentproject.models.marking import Code, Document, LLMComment, Rule, Topic
 from automaticgradingagentproject.repositories import markingdao
 
@@ -29,6 +30,12 @@ def get_teacher_config(db:Session,topic_id:int):
     topic = topic_repo.get(topic_id)
     if topic is None:
         raise exception.TopicNotFound(topic_id)
+
+    if topic.total_score <= GUARANTEED_SCORE:
+        raise ValueError(
+            f"专题{topic.id}：总分必须大于保底分 {GUARANTEED_SCORE}，"
+            f"当前为 {topic.total_score}"
+        )
 
     # 只读取教师可配置的顶层类型，系统 AST 行不参与评分权重。
     rows = db.execute(
@@ -62,13 +69,16 @@ def get_basic(db: Session, topic_id: int):
             LLMComment.document_id,
             LLMComment.code_id,
             LLMComment.topic_id,
+            Document.word_doc,
+            Code.source_code,
         )
+        # 关联的作业仍然存在，避免已删除作业的孤儿记录进入批改队列；
+        # 同时带出文件路径，供评分时判定提交是否完整。
+        .join(Document, LLMComment.document_id == Document.id)
+        .join(Code, LLMComment.code_id == Code.id)
         .where(
             LLMComment.topic_id == topic_id,
             LLMComment.comment == "",
-            # 关联的作业仍然存在，避免已删除作业的孤儿记录进入批改队列。
-            LLMComment.document_id.in_(select(Document.id)),
-            LLMComment.code_id.in_(select(Code.id)),
             LLMComment.topic_id.in_(select(Topic.id)),
         )
         .order_by(LLMComment.id)
@@ -82,7 +92,9 @@ def get_basic(db: Session, topic_id: int):
               "student_id":basic[2],
               "doc_id":basic[3],
               "code_id":basic[4],
-              "topic_id":basic[5]
+              "topic_id":basic[5],
+              "doc_path":basic[6],
+              "code_path":basic[7],
         })
 
     return basics

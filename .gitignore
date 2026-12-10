@@ -16,11 +16,29 @@ wheels/
 
 
 *.db
-*.db.bak
-*.db.bak.20261113181432
+app.db.bak-*
 # promote
 context/
 
 .claude/settings.local.json
 
 notes/
+
+.claude/
+
+CLAUDE.md
+app.db.bak.*
+app.db.bak
+problems/
+
+marking-agent相关文档
+/reqs
+submodule_problems/
+.codex/
+.archify/
+
+.idea/
+
+.superpowers/
+
+run.bat

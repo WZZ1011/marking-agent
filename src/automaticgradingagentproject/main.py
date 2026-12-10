@@ -3,10 +3,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from automaticgradingagentproject.api.agentapi import agent_router
 from automaticgradingagentproject.api.markingapi import marking_router
-from automaticgradingagentproject.api.userapi import userrouter
+from automaticgradingagentproject.api.teacherapi import teacher_router
 
 app=FastAPI()
-app.include_router(userrouter)
+app.include_router(teacher_router)
 app.include_router(marking_router)
 app.include_router(agent_router)
 

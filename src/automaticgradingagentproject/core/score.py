@@ -1,4 +1,57 @@
+import math
+import re
+import unicodedata
+
+from automaticgradingagentproject.core.enums.format_error_enum import DocFormatCheck
+from automaticgradingagentproject.core.enums.meaning_grade_enum import MeaningGradeEnum
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
+from automaticgradingagentproject.core.rule_types import (
+    RULE_TYPE_META,
+    SCORING_RULE_TYPES,
+)
+from automaticgradingagentproject.core.score_policy import (
+    decide_level,
+    max_level_for,
+)
+
+_FORMAT_CHECK_LABELS = {
+    DocFormatCheck.FILE_NAMING.value: "文件命名",
+    DocFormatCheck.LINE_SPACING.value: "行间距",
+    DocFormatCheck.PAGE_NUMBER_FORMAT.value: "页码格式",
+}
+
+_MEANING_GRADES: dict[str, tuple[str, int, str]] = {
+    MeaningGradeEnum.A.value: ("A", 0, "逻辑自洽，且与代码/测试反馈一致"),
+    MeaningGradeEnum.B.value: ("B", 1, "逻辑自洽，但与代码/测试反馈存在矛盾"),
+    MeaningGradeEnum.C.value: ("C", 2, "章节之间存在逻辑不自洽"),
+}
+
+_FINAL_SCORE_PATTERNS = (
+    re.compile(r"最终得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"总得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"(?:^|[\s，,。；;])得分\s*(?:为|是)?\s*[:：]?\s*(\d+(?:\.\d+)?)"),
+)
+
+
+def parse_final_score(comment: str | None) -> float | None:
+    """从 AI 评语中解析「最终得分」。
+
+    只用于迁移前的历史行：这些行有 ai_comment 但没有 ai_score。
+    解析不到时返回 None，调用方应保留当前分数，不能用猜测值覆盖。
+    """
+    if not comment:
+        return None
+
+    text = unicodedata.normalize("NFKC", comment).replace(" ", " ")
+    for pattern in _FINAL_SCORE_PATTERNS:
+        matched = pattern.search(text)
+        if matched is None:
+            continue
+        try:
+            return float(matched.group(1))
+        except ValueError:
+            continue
+    return None
 
 
 def _weight_percent(weight: dict, rule_type: RuleTypeEnum) -> float:
@@ -9,72 +62,451 @@ def _weight_percent(weight: dict, rule_type: RuleTypeEnum) -> float:
     return value or 0
 
 
+def calculation_deduction(deduction: float, de_level: int | float, max_level: int,
+                          score_proportion: float):
+    if max_level <= 0:
+        return deduction
+    unit_penalty = score_proportion / max_level
+    applied_level = max(0, min(de_level, max_level))
+    return deduction + applied_level * unit_penalty
+
+
+def _format_points(value: float | int | None) -> str:
+    """把分值格式化为人类可读文本，最多保留两位小数。"""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "0"
+    rounded = round(float(value), 2)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(int(round(rounded)))
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+_SCORE_EPSILON = 1e-9
+
+# 提交完整（文档和源码各至少一份非空文件）时的全局保底分。
+GUARANTEED_SCORE = 60
+
+
+def _effective_guaranteed(guaranteed_score: int, total_score: int,
+                          submission_complete: bool) -> int:
+    """计算本次实际生效的保底分。
+
+    提交不完整时不给保底；总分不高于保底分（或保底值为负数/异常大）时
+    也关闭保底，避免出现负的可扣分总额。正常情况下专题总分由
+    配置校验保证大于 ``GUARANTEED_SCORE``。
+    """
+    if not submission_complete:
+        return 0
+    guaranteed = max(0, int(guaranteed_score))
+    if total_score <= guaranteed:
+        return 0
+    return guaranteed
+
+
+def _floored_final_score(total_score: int, deduction: float) -> int:
+    """AI 最终得分向下取整，并用 epsilon 吸收浮点累加误差。"""
+    raw = total_score - deduction
+    # 先 clamp 再取整：扣分超过总分得 0，负扣分不会超过满分。
+    clamped = min(float(total_score), max(0.0, raw))
+    return min(total_score, math.floor(clamped + _SCORE_EPSILON))
+
+
+def _as_list(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
+def _as_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "；".join(str(item) for item in value)
+    return str(value)
+
+
+def _truncate(value: object, limit: int = 300) -> str:
+    text = _as_text(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+def _format_items(payload: dict) -> list[dict]:
+    items = []
+    for key, value in payload.items():
+        if key in ("count", "messages", "review") or not isinstance(value, dict):
+            continue
+        raw = str(getattr(key, "value", key))
+        items.append({
+            "name": _FORMAT_CHECK_LABELS.get(raw, raw),
+            "count": value.get("count", 0),
+            "messages": _as_list(value.get("messages")),
+        })
+    return items
+
+
+def _ast_items(payload: dict) -> list[dict]:
+    items = []
+    for key, value in payload.items():
+        if key == "count" or not isinstance(value, dict):
+            continue
+        raw = str(getattr(key, "value", key))
+        items.append({"name": raw, "count": value.get("count", 0)})
+    return items
+
+
+def _chapter_items(payload: dict) -> list[dict]:
+    missing = payload.get("missing")
+    if not isinstance(missing, list):
+        return []
+    return [
+        {"name": str(name), "count": 1}
+        for name in missing
+        if isinstance(name, str) and name.strip()
+    ]
+
+
+def _chapter_missing_note(count: int | float, applied: int,
+                          review: dict | None = None) -> str:
+    """章节缺失按分档扣分，说明文案不能沿用“命中数 / 上限”的通用写法。"""
+    if count <= 0:
+        note = "未发现缺失章节"
+    else:
+        max_level = max_level_for(RuleTypeEnum.CHAPTER_MISSING)
+        note = (
+            f"缺失 {_format_points(count)} 章，"
+            f"按 {applied} 级扣分（上限 {max_level} 级）"
+        )
+    if isinstance(review, dict):
+        recovered = review.get("recovered")
+        if isinstance(recovered, list) and recovered:
+            note += f"；章节复核已恢复：{'、'.join(map(str, recovered))}"
+        error_message = review.get("error_message")
+        if error_message:
+            note += f"；章节复核未完成：{_truncate(error_message)}"
+    return note
+
+
+def _code_consistency(word_parsing_return: dict) -> dict | None:
+    """报告与代码一致性只做展示，不产生扣分。"""
+    payload = word_parsing_return.get(RuleTypeEnum.REPORT_CODE_MATCH)
+    if payload is None:
+        payload = word_parsing_return.get(RuleTypeEnum.REPORT_CODE_MATCH.value)
+    if not isinstance(payload, dict):
+        return None
+
+    count = payload.get("count", 0)
+    if isinstance(count, bool) or not isinstance(count, (int, float)):
+        count = 0
+    return {
+        "checked": payload.get("checked") is True,
+        "count": count,
+        "messages": _as_list(payload.get("messages")),
+    }
+
+
+def _base_entry(rule: RuleTypeEnum, weight: dict,
+                deductible_score: float) -> dict:
+    meta = RULE_TYPE_META.get(rule, {})
+    max_level = max_level_for(rule)
+    weight_percent = _weight_percent(weight, rule)
+    max_points = weight_percent / 100 * deductible_score
+    unit_points = max_points / max_level if max_level else 0
+    return {
+        #身份
+        "rule": rule.value,
+        "label": meta.get("label", rule.value),
+        "description": meta.get("description", ""),
+
+        "count": None,
+        "status": "unavailable",
+        "de_level": 0,
+        "applied": 0,
+        "max_level": max_level,
+        "max_hits": max_level,
+        "weight_percent": weight_percent,
+        "max_points": max_points,
+        "unit_points": unit_points,
+        "unit_points_text": _format_points(unit_points),
+        "deducted_points": 0,
+        "deducted_points_text": "0",
+        "note": "未提供该模块结果，不参与评分",
+        "items": [],
+        "messages": [],
+        "review": None,
+        "skip_reason": None,
+        "details": {},
+        "grade": None,
+        "checked": None,
+    }
+
+
+def _format_note(rule: RuleTypeEnum, count: int | float, applied: int,
+                 skipped: bool = False) -> str:
+    max_level = max_level_for(rule)
+    if skipped:
+        return "基础设施错误，不扣学生分"
+    if applied <= 0:
+        return "未发现该模块错误"
+    if count > max_level:
+        return f"共 {count} 项，达到上限，按 {max_level} 项扣分"
+    return f"共 {count} 项，未超过上限 {max_level} 项"
+
+
+def score_report(
+    weight: dict,
+    total_score: int,
+    word_parsing_return: dict,
+    ast_validation_return: dict,
+    sandbox_validation_return: dict,
+    meaning_validation_return: dict,
+    *,
+    guaranteed_score: int = 0,
+    submission_complete: bool = True,
+) -> dict:
+    """按与 ``score_`` 完全相同的顺序计算分数，并旁路记录逐项扣分。
+
+    ``score_`` 的浮点累加顺序必须保持不变：不同顺序相加可能产生末位差异。
+    因此这里复刻原来的四段遍历，只额外记录每次 ``calculation_deduction``
+    调用前后的差值。最终得分向下取整（epsilon 吸收浮点误差），扣分合计按
+    ``total_score - final_score`` 反推；逐项明细保留未取整值。
+
+    提交完整时，各规则只在 ``total_score - effective_guaranteed`` 的范围内
+    分摊扣分；提交不完整或总分不高于保底分时，保底不生效。
+    """
+    effective_guaranteed = _effective_guaranteed(
+        guaranteed_score, total_score, submission_complete
+    )
+    deductible_score = total_score - effective_guaranteed
+
+    entries: dict[RuleTypeEnum, dict] = {}
+    deduction = 0
+
+    def entry_for(rule: RuleTypeEnum) -> dict:
+        if rule not in entries:
+            entries[rule] = _base_entry(rule, weight, deductible_score)
+        return entries[rule]
+
+    def record(rule: RuleTypeEnum, payload: dict, level: int | float, *,
+               status: str, note: str, items: list[dict] | None = None,
+               messages: list[str] | None = None, review: dict | None = None,
+               skip_reason: str | None = None, details: dict | None = None,
+               grade: str | None = None, checked: object = None,
+               legacy_count: int | float | None = None) -> None:
+        nonlocal deduction
+        entry = entry_for(rule)
+        entry["count"] = (
+            payload.get("count", 0) if legacy_count is None else legacy_count
+        )
+        entry["status"] = status
+        entry["de_level"] = 0 if status == "skipped" else level
+        # ``applied`` 是过渡期兼容字段，与新的等级字段保持同步。
+        entry["applied"] = entry["de_level"]
+        entry["note"] = note
+        entry["items"] = items or []
+        entry["messages"] = messages or []
+        entry["review"] = review
+        entry["skip_reason"] = skip_reason
+        entry["details"] = details or {}
+        entry["grade"] = grade
+        entry["checked"] = checked
+
+        before = deduction
+        if status != "skipped":
+            deduction = calculation_deduction(
+                deduction, level, entry["max_level"], entry["max_points"]
+            )
+        entry["deducted_points"] = deduction - before
+        entry["deducted_points_text"] = _format_points(entry["deducted_points"])
+
+    # 与 score_ 相同的遍历顺序：word -> ast -> sandbox -> meaning。
+    if isinstance(word_parsing_return, dict):
+        for key, value in word_parsing_return.items():
+            if key == RuleTypeEnum.FORMAT_ERROR and isinstance(value, dict):
+                decision = decide_level(RuleTypeEnum.FORMAT_ERROR, value)
+                record(
+                    RuleTypeEnum.FORMAT_ERROR, value, decision.de_level,
+                    status="deducted" if decision.de_level > 0 else "ok",
+                    note=_format_note(
+                        RuleTypeEnum.FORMAT_ERROR,
+                        decision.legacy_count or 0,
+                        decision.de_level,
+                    ),
+                    items=_format_items(value),
+                    messages=_as_list(value.get("messages")),
+                    legacy_count=decision.legacy_count,
+                )
+            elif key == RuleTypeEnum.CHAPTER_MISSING and isinstance(value, dict):
+                decision = decide_level(RuleTypeEnum.CHAPTER_MISSING, value)
+                raw_review = value.get("review")
+                review = raw_review if isinstance(raw_review, dict) else None
+                record(
+                    RuleTypeEnum.CHAPTER_MISSING, value, decision.de_level,
+                    status="deducted" if decision.de_level > 0 else "ok",
+                    note=_chapter_missing_note(
+                        decision.legacy_count or 0,
+                        decision.de_level,
+                        review,
+                    ),
+                    items=_chapter_items(value),
+                    messages=_as_list(value.get("messages")),
+                    review=review,
+                    legacy_count=decision.legacy_count,
+                )
+    if isinstance(ast_validation_return, dict):
+        for key, value in ast_validation_return.items():
+            if key == RuleTypeEnum.AST_ERROR and isinstance(value, dict):
+                decision = decide_level(RuleTypeEnum.AST_ERROR, value)
+                record(
+                    RuleTypeEnum.AST_ERROR, value, decision.de_level,
+                    status="deducted" if decision.de_level > 0 else "ok",
+                    note=_format_note(
+                        RuleTypeEnum.AST_ERROR,
+                        decision.legacy_count or 0,
+                        decision.de_level,
+                    ),
+                    items=_ast_items(value),
+                    legacy_count=decision.legacy_count,
+                )
+
+    if isinstance(sandbox_validation_return, dict):
+        for key, value in sandbox_validation_return.items():
+            if not isinstance(value, dict):
+                continue
+            if key == RuleTypeEnum.RUNNING_NO_RESULT:
+                decision = decide_level(RuleTypeEnum.RUNNING_NO_RESULT, value)
+                # skipped 与正常分支共用同一份 details，只构造一次。
+                details = {
+                    "compilation_error_message": _truncate(
+                        value.get("compilation_error_message")
+                    ),
+                    "error_message": _as_text(value.get("error_message")),
+                }
+                if decision.skipped:
+                    record(
+                        RuleTypeEnum.RUNNING_NO_RESULT, value, 0,
+                        status="skipped",
+                        note="沙箱基础设施/契约异常，本模块不参与评分、不扣学生分",
+                        skip_reason=_as_text(decision.skip_reason),
+                        details=details,
+                        legacy_count=decision.legacy_count,
+                    )
+                else:
+                    record(
+                        RuleTypeEnum.RUNNING_NO_RESULT, value, decision.de_level,
+                        status="deducted" if decision.de_level > 0 else "ok",
+                        note=_format_note(
+                            RuleTypeEnum.RUNNING_NO_RESULT,
+                            decision.legacy_count or 0,
+                            decision.de_level,
+                        ),
+                        details=details,
+                        legacy_count=decision.legacy_count,
+                    )
+            elif key == RuleTypeEnum.RUNNING_RESULT_ERROR:
+                decision = decide_level(RuleTypeEnum.RUNNING_RESULT_ERROR, value)
+                record(
+                    RuleTypeEnum.RUNNING_RESULT_ERROR, value, decision.de_level,
+                    status="deducted" if decision.de_level > 0 else "ok",
+                    note=(
+                        f"共 {decision.legacy_count or 0} 项，"
+                        f"按 {decision.de_level} 次计扣；"
+                        f"pass_rate 仅展示，不参与计分"
+                    ),
+                    details={
+                        "pass_rate": value.get("pass_rate"),
+                        "average_run_time": value.get("average_run_time"),
+                    },
+                    legacy_count=decision.legacy_count,
+                )
+
+    if isinstance(meaning_validation_return, dict):
+        for key, value in meaning_validation_return.items():
+            if key == RuleTypeEnum.MEANING_ANALYSIS and isinstance(value, dict):
+                decision = decide_level(RuleTypeEnum.MEANING_ANALYSIS, value)
+                # grade_info / grade_note 是查表派生的展示数据，不是 decision 的别名。
+                grade_info = (
+                    _MEANING_GRADES.get(decision.grade.value)
+                    if decision.grade else None
+                )
+                grade_note = grade_info[2] if grade_info else "语义档位无法识别"
+                if decision.skipped:
+                    record(
+                        RuleTypeEnum.MEANING_ANALYSIS, value, 0,
+                        status="skipped",
+                        note=(
+                            "语义分析未参与评分："
+                            f"{_truncate(decision.skip_reason or '未返回可用结果')}"
+                        ),
+                        skip_reason=_as_text(decision.skip_reason),
+                        grade=grade_info[0] if grade_info else None,
+                        legacy_count=decision.legacy_count,
+                    )
+                else:
+                    record(
+                        RuleTypeEnum.MEANING_ANALYSIS, value, decision.de_level,
+                        status="deducted" if decision.de_level > 0 else "ok",
+                        note=(
+                            f"{grade_info[0] if grade_info else '?'} 档：{grade_note}，"
+                            f"按 {decision.de_level} 级计扣"
+                        ),
+                        items=(
+                            [{"name": grade_info[0], "count": 1,
+                              "label": f"{grade_info[0]} 档"}]
+                            if grade_info else []
+                        ),
+                        grade=grade_info[0] if grade_info else None,
+                        legacy_count=decision.legacy_count,
+                    )
+
+    # 没有上报的规则补占位条目，避免评语把缺失模块当成满分。
+    for rule in SCORING_RULE_TYPES:
+        entry_for(rule)
+
+    ordered_entries = [entries[rule] for rule in SCORING_RULE_TYPES]
+    # 逐项扣分保留未取整值（entries[].deducted_points），仅最终得分取整。
+    final_score = _floored_final_score(total_score, deduction)
+    # 报告必须满足 总分 - 扣分合计 = 得分，扣分合计按取整后的得分反推。
+    total_deduction = total_score - final_score
+
+    contents = (
+        word_parsing_return.get("contents")
+        if isinstance(word_parsing_return, dict) else None
+    )
+    chapters = [str(key) for key in contents] if isinstance(contents, dict) else []
+
+    return {
+        "total_score": total_score,
+        "guaranteed_score": effective_guaranteed,
+        "guaranteed_score_text": _format_points(effective_guaranteed),
+        "deductible_score": deductible_score,
+        "deductible_score_text": _format_points(deductible_score),
+        "submission_complete": bool(submission_complete),
+        "final_score": final_score,
+        "final_score_text": _format_points(final_score),
+        "total_deduction": total_deduction,
+        "total_deduction_text": _format_points(total_deduction),
+        "chapters": chapters,
+        "code_consistency": (
+            _code_consistency(word_parsing_return)
+            if isinstance(word_parsing_return, dict) else None
+        ),
+        "entries": ordered_entries,
+    }
+
+
 def score_(weight: dict, total_score: int, word_parsing_return: dict,
            ast_validation_return: dict, sandbox_validation_return: dict,
-           meaning_validation_return: dict):
-    deduction = 0
-    for key, value in word_parsing_return.items():
-        if key == RuleTypeEnum.FORMAT_ERROR:
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.FORMAT_ERROR) / 100 * total_score
-            max_hits = 3
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-        elif key == RuleTypeEnum.CHAPTER_MISSING:
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.CHAPTER_MISSING) / 100 * total_score
-            max_hits = 2
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-        elif key == RuleTypeEnum.REPORT_CODE_MATCH:
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.REPORT_CODE_MATCH) / 100 * total_score
-            max_hits = 3
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-
-    for key, value in ast_validation_return.items():
-        if key == RuleTypeEnum.AST_ERROR:
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.AST_ERROR) / 100 * total_score
-            max_hits = 4
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-
-    for key, value in sandbox_validation_return.items():
-        if key == RuleTypeEnum.RUNNING_NO_RESULT:
-            # error_message 非空表示 Docker/配置等基础设施错误，不扣学生分。
-            if value.get("error_message"):
-                continue
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.RUNNING_NO_RESULT) / 100 * total_score
-            max_hits = 1
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-        elif key in (RuleTypeEnum.RUNNING_RESULT_ERROR, "running_result_error"):
-            # 沙箱报告使用小写 key；评分统一按 count 扣分，pass_rate 只是展示字段。
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.RUNNING_RESULT_ERROR) / 100 * total_score
-            max_hits = 1
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-
-    for key, value in meaning_validation_return.items():
-        if key == RuleTypeEnum.MEANING_ANALYSIS:
-            # 语义分析不可用时（缺文本/模型调用失败）不扣学生分。
-            if value.get("error_message"):
-                continue
-            # A=0、B=1、C=2，max_hits=2：B 扣一半，C 扣全部。
-            count = value["count"]
-            score_proportion = _weight_percent(weight, RuleTypeEnum.MEANING_ANALYSIS) / 100 * total_score
-            max_hits = 2
-            deduction = calculation_deduction(deduction, count, max_hits, score_proportion)
-
-    answer = total_score - deduction
-    return max(0, min(total_score, answer))
-                           
-         
-
-
-
-def calculation_deduction(deduction:float,count:int,max_hits:int,score_proportion:float):
-    unit_penalty = score_proportion/max_hits
-    if count>max_hits:
-        deduction+=max_hits*unit_penalty
-    else:
-        deduction+=count*unit_penalty
-    return deduction
+           meaning_validation_return: dict, *, guaranteed_score: int = 0,
+           submission_complete: bool = True):
+    return score_report(
+        weight, total_score, word_parsing_return, ast_validation_return,
+        sandbox_validation_return, meaning_validation_return,
+        guaranteed_score=guaranteed_score,
+        submission_complete=submission_complete,
+    )["final_score"]

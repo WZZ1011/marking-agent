@@ -27,6 +27,8 @@ from automaticgradingagentproject.schemas.markingschemas import (
 )
 from automaticgradingagentproject.services import agent_service, marking_service
 from automaticgradingagentproject.services.agent_service import (
+    _is_non_empty_file,
+    _submission_complete,
     get_marking_result,
     marking_batch,
 )
@@ -36,8 +38,7 @@ TEACHER_CONFIG = {
     "weights": {
         RuleTypeEnum.FORMAT_ERROR: 10,
         RuleTypeEnum.CHAPTER_MISSING: 10,
-        RuleTypeEnum.REPORT_CODE_MATCH: 10,
-        RuleTypeEnum.AST_ERROR: 15,
+        RuleTypeEnum.AST_ERROR: 25,
         RuleTypeEnum.RUNNING_NO_RESULT: 20,
         RuleTypeEnum.RUNNING_RESULT_ERROR: 25,
         RuleTypeEnum.MEANING_ANALYSIS: 10,
@@ -72,7 +73,7 @@ async def test_marking_batch_normal():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
 
     }
@@ -90,6 +91,17 @@ async def test_marking_batch_normal():
                          "error_count":0}
         assert g.ainvoke.await_count == 2
         assert repo.update.call_count == 2
+        update_calls = {
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
+        }
+        expected_success = {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
+        assert update_calls == {1: expected_success, 2: expected_success}
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
@@ -126,7 +138,7 @@ async def test_marking_batch_one_error():
         "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
-        "output": {},
+        "output": {"score": 80},
         "llm_comment": "1_很好",
     }
 
@@ -155,18 +167,82 @@ async def test_marking_batch_one_error():
         # Assert
         assert result == {"ok": "批阅完成", "error_count": 1}
         assert g.ainvoke.await_count == 2
-        assert repo.update.call_count == 1
+        assert repo.update.call_count == 2
         gb.assert_called_once_with(db, 1)
         cfg.assert_called_once_with(db, 1)
         db.commit.assert_called_once()
         db.rollback.assert_not_called()
 
-        # 失败条目不写库，保持空评语，便于下次重试
+        # 成功项写评语并清空失败原因；失败项只写原因，comment 保持为空便于重试
         update_calls = {
-            call.args[0]: call.kwargs["comment"]
-            for call in repo.update.call_args_list
+            call.args[0]: call.kwargs for call in repo.update.call_args_list
         }
-        assert update_calls == {1: "1_很好"}
+        assert update_calls[1] == {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
+        assert "comment" not in update_calls[2]
+        assert "图节点爆炸了" in update_calls[2]["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_marking_batch_retry_clears_error_message():
+    db = MagicMock()
+    basics = [{
+        "id": 1,
+        "student_name": "test_student_name_1",
+        "student_id": "test_student_id_1",
+        "doc_id": 1,
+        "code_id": 1,
+        "topic_id": 1,
+    }]
+    fake_graph_result = {
+        "basic": {"id": 1},
+        "teacher_config": {},
+        "word_parsing_return": {},
+        "ast_validation_return": {},
+        "sandbox_validation_return": {},
+        "output": {"score": 80},
+        "llm_comment": "1_很好",
+    }
+
+    with patch(
+        "automaticgradingagentproject.services.agent_service.get_basic",
+        return_value=basics,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.get_teacher_config",
+        return_value=TEACHER_CONFIG,
+    ), patch(
+        "automaticgradingagentproject.services.agent_service.graph",
+        autospec=True,
+    ) as g, patch(
+        "automaticgradingagentproject.services.agent_service.LLMCommentDao",
+        autospec=True,
+    ) as Dao:
+        # 第一次失败，第二次重试成功
+        g.ainvoke = AsyncMock(
+            side_effect=[RuntimeError("LLM 超时"), fake_graph_result]
+        )
+        repo = Dao.return_value
+
+        first = await marking_batch(db, 1)
+        assert first == {"ok": "批阅完成", "error_count": 1}
+        assert repo.update.call_args.kwargs["error_message"] == "RuntimeError: LLM 超时"
+        assert "comment" not in repo.update.call_args.kwargs
+
+        repo.update.reset_mock()
+        second = await marking_batch(db, 1)
+        assert second == {"ok": "批阅完成", "error_count": 0}
+        assert repo.update.call_args.kwargs == {
+            "comment": "1_很好",
+            "score": 80,
+            "ai_comment": "1_很好",
+            "ai_score": 80,
+            "error_message": None,
+        }
 
 
 @pytest.mark.asyncio
@@ -199,14 +275,14 @@ def test_get_marking_result_serializes():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
@@ -217,7 +293,8 @@ def test_get_marking_result_serializes():
                 ),
                 LLMComment(
                     student_name="学生B", student_id="2", document_id=2,
-                    code_id=2, topic_id=1, comment="评语B",
+                    code_id=2, topic_id=1, comment="",
+                    error_message="RuntimeError: LLM 超时",
                 ),
                 LLMComment(
                     student_name="学生C", student_id="3", document_id=3,
@@ -232,9 +309,134 @@ def test_get_marking_result_serializes():
             assert data["total"] == 2
 
             response = GetMarkingResultsResponse(**data)
-            assert [item.llm_comment for item in response.items] == ["评语A", "评语B"]
+            assert [item.llm_comment for item in response.items] == ["评语A", ""]
+            assert [item.error_message for item in response.items] == [
+                None, "RuntimeError: LLM 超时",
+            ]
+            assert [item.score for item in response.items] == [None, None]
+            assert [item.ai_comment for item in response.items] == [None, None]
+            assert [item.ai_score for item in response.items] == [None, None]
 
             assert get_marking_result(db, 1, 20)["total"] == 3
+    finally:
+        engine.dispose()
+
+
+def test_submission_complete_requires_both_non_empty_files(tmp_path):
+    doc = tmp_path / "report.docx"
+    doc.write_bytes(b"doc")
+    code = tmp_path / "main.cpp"
+    code.write_bytes(b"int main() { return 0; }")
+    empty = tmp_path / "empty.cpp"
+    empty.write_bytes(b"")
+
+    assert _is_non_empty_file(str(doc)) is True
+    assert _submission_complete(str(doc), str(code)) is True
+
+    assert _is_non_empty_file(str(empty)) is False
+    assert _submission_complete(str(doc), str(empty)) is False
+    assert _submission_complete(str(tmp_path / "missing.docx"), str(code)) is False
+    assert _submission_complete(str(tmp_path), str(code)) is False
+    assert _submission_complete(None, str(code)) is False
+    assert _submission_complete("", str(code)) is False
+
+
+@pytest.mark.asyncio
+async def test_marking_batch_guaranteed_score_uses_submission_completeness(
+    tmp_path, monkeypatch
+):
+    url = f"sqlite:///{(tmp_path / 'guaranteed.db').as_posix()}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    monkeypatch.setenv("AST_DATABASE_URL", url)
+
+    doc_path = tmp_path / "report.docx"
+    doc_path.write_bytes(b"doc")
+    code_path = tmp_path / "main.cpp"
+    code_path.write_bytes(b"int main() { return 0; }")
+    empty_code = tmp_path / "empty.cpp"
+    empty_code.write_bytes(b"")
+
+    async def fake_llm_comment(*args):
+        return "测试评语"
+
+    monkeypatch.setattr(agent_service, "llm_comment_", fake_llm_comment)
+    monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {"full_text": "", "word_parsing_return": {}},
+    )
+    monkeypatch.setattr(
+        agent_service,
+        "AST_validation",
+        lambda code_id: {"ast_error": {"count": 4}},
+    )
+    monkeypatch.setattr(
+        agent_service,
+        "sandbox_runing_validation",
+        lambda code_id, test_cases, expected: {},
+    )
+    monkeypatch.setattr(
+        agent_service, "llm_meaning_analysis", AsyncMock(return_value={})
+    )
+
+    try:
+        with Session(engine) as db:
+            topic = marking_service.insert_topic(db, "topic1", "d", 100)
+            weights = {
+                RuleTypeEnum.FORMAT_ERROR.value: 10,
+                RuleTypeEnum.CHAPTER_MISSING.value: 10,
+                RuleTypeEnum.AST_ERROR.value: 25,
+                RuleTypeEnum.RUNNING_NO_RESULT.value: 20,
+                RuleTypeEnum.RUNNING_RESULT_ERROR.value: 25,
+                RuleTypeEnum.MEANING_ANALYSIS.value: 10,
+            }
+            for rule in db.scalars(
+                select(Rule).where(Rule.topic_id == topic.id)
+            ).all():
+                if rule.name in weights:
+                    rule.weight = weights[rule.name]
+
+            db.add_all([
+                Document(
+                    id=1, word_doc=str(doc_path), content_hash="doc-1",
+                    student_id="s1", topic_id=topic.id,
+                ),
+                Code(
+                    id=1, source_code=str(code_path), content_hash="code-1",
+                    student_id="s1", topic_id=topic.id,
+                ),
+                Document(
+                    id=2, word_doc=str(doc_path), content_hash="doc-2",
+                    student_id="s2", topic_id=topic.id,
+                ),
+                Code(
+                    id=2, source_code=str(empty_code), content_hash="code-2",
+                    student_id="s2", topic_id=topic.id,
+                ),
+                LLMComment(
+                    id=1, student_name="完整学生", student_id="s1",
+                    document_id=1, code_id=1, topic_id=topic.id, comment="",
+                ),
+                LLMComment(
+                    id=2, student_name="缺源码学生", student_id="s2",
+                    document_id=2, code_id=2, topic_id=topic.id, comment="",
+                ),
+            ])
+            db.commit()
+
+            result = await marking_batch(db, topic.id)
+            assert result == {"ok": "批阅完成", "error_count": 0}
+
+            db.expire_all()
+            complete = db.get(LLMComment, 1)
+            incomplete = db.get(LLMComment, 2)
+            # AST 权重 25%、满级 4：完整提交按 40 分可扣总额计 10 分 → 90；
+            # 缺源码按 100 分计 25 分 → 75。
+            assert complete.score == 90
+            assert complete.ai_score == 90
+            assert incomplete.score == 75
+            assert incomplete.ai_score == 75
     finally:
         engine.dispose()
 
@@ -252,6 +454,13 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
         return "测试评语"
 
     monkeypatch.setattr(agent_service, "llm_comment_", fake_llm_comment)
+    # 文档解析会自建 SessionLocal / 读真实文件，这里用固定结果隔离外部依赖；
+    # contents 为空时语义分析直接返回 error_message，不会发起网络调用。
+    monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {"full_text": "", "word_parsing_return": {}},
+    )
 
     try:
         with Session(engine) as db:
@@ -259,8 +468,7 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
             weights = {
                 RuleTypeEnum.FORMAT_ERROR.value: 10,
                 RuleTypeEnum.CHAPTER_MISSING.value: 10,
-                RuleTypeEnum.REPORT_CODE_MATCH.value: 10,
-                RuleTypeEnum.AST_ERROR.value: 15,
+                RuleTypeEnum.AST_ERROR.value: 25,
                 RuleTypeEnum.RUNNING_NO_RESULT.value: 20,
                 RuleTypeEnum.RUNNING_RESULT_ERROR.value: 25,
                 RuleTypeEnum.MEANING_ANALYSIS.value: 10,
@@ -285,14 +493,14 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
                 id=1,
                 word_doc="batch-integration.docx",
                 content_hash="batch-integration-doc",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(Code(
                 id=1,
                 source_code=str(fixture),
                 content_hash="batch-integration",
-                user_id="u1",
+                student_id="u1",
                 topic_id=topic.id,
             ))
             db.add(LLMComment(
@@ -322,7 +530,12 @@ async def test_marking_batch_persists_comment(tmp_path, monkeypatch):
             pending = db.get(LLMComment, 1)
             already = db.get(LLMComment, 2)
             assert pending is not None and pending.comment == "测试评语"
+            assert pending.score is not None
+            assert pending.ai_comment == "测试评语"
+            assert pending.ai_score == pending.score
             assert already is not None and already.comment == "已有评语"
+            assert already.ai_comment is None
+            assert already.ai_score is None
     finally:
         engine.dispose()
 
@@ -339,14 +552,14 @@ def test_get_basic_filters_pending_and_topic():
             db.add_all([
                 Document(
                     id=i, word_doc=f"doc{i}", content_hash=f"doc-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
             db.add_all([
                 Code(
                     id=i, source_code=f"code{i}.cpp", content_hash=f"code-hash-{i}",
-                    user_id=str(i), topic_id=1 if i < 3 else 2,
+                    student_id=str(i), topic_id=1 if i < 3 else 2,
                 )
                 for i in (1, 2, 3)
             ])
@@ -366,7 +579,10 @@ def test_get_basic_filters_pending_and_topic():
             ])
             db.commit()
 
-            assert [row["id"] for row in get_basic(db, 1)] == [1]
+            topic1_rows = get_basic(db, 1)
+            assert [row["id"] for row in topic1_rows] == [1]
+            assert topic1_rows[0]["doc_path"] == "doc1"
+            assert topic1_rows[0]["code_path"] == "code1.cpp"
             assert [row["id"] for row in get_basic(db, 2)] == [3]
             assert get_basic(db, 99) == []
     finally:
@@ -406,10 +622,23 @@ def test_score_applies_running_no_result():
     assert result == 75
 
 
+def test_report_code_match_is_not_scored():
+    result = score_(
+        {RuleTypeEnum.REPORT_CODE_MATCH: 30},
+        100,
+        {RuleTypeEnum.REPORT_CODE_MATCH: {"count": 3, "checked": False}},
+        {}, {}, {},
+    )
+    assert result == 100
+
+
 def test_score_meaning_grade_a_no_deduction():
     result = score_(
         {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {},
-        {"meaning_analysis": {"count": 0, MeaningGradeEnum.A.value: {"count": 1}}},
+        {"meaning_analysis": {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.A.value,
+        }},
     )
     assert result == 100
 
@@ -417,7 +646,10 @@ def test_score_meaning_grade_a_no_deduction():
 def test_score_meaning_grade_b_deducts_half():
     result = score_(
         {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {},
-        {"meaning_analysis": {"count": 1, MeaningGradeEnum.B.value: {"count": 1}}},
+        {"meaning_analysis": {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+        }},
     )
     assert result == 90
 
@@ -425,7 +657,10 @@ def test_score_meaning_grade_b_deducts_half():
 def test_score_meaning_grade_c_deducts_all():
     result = score_(
         {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {},
-        {"meaning_analysis": {"count": 2, MeaningGradeEnum.C.value: {"count": 1}}},
+        {"meaning_analysis": {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.C.value,
+        }},
     )
     assert result == 80
 
@@ -433,7 +668,10 @@ def test_score_meaning_grade_c_deducts_all():
 def test_score_skips_meaning_error():
     result = score_(
         {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {},
-        {"meaning_analysis": {"count": 0, "error_message": "缺少文档内容"}},
+        {"meaning_analysis": {
+            "status": "skipped",
+            "error_message": "缺少文档内容",
+        }},
     )
     assert result == 100
 
@@ -469,21 +707,21 @@ async def test_llm_meaning_analysis_without_contents_skips_llm(monkeypatch):
 
     ainvoke.assert_not_awaited()
     payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
-    assert payload["count"] == 0
+    assert payload["status"] == "skipped"
     assert payload["error_message"]
+    assert "count" not in payload
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("content", "grade", "severity"),
+    ("content", "grade"),
     [
-        ("a", MeaningGradeEnum.A, 0),
-        ("B档", MeaningGradeEnum.B, 1),
-        ("C", MeaningGradeEnum.C, 2),
+        ("a", MeaningGradeEnum.A),
+        ("B档", MeaningGradeEnum.B),
+        ("C", MeaningGradeEnum.C),
     ],
 )
-async def test_llm_meaning_analysis_parses_grade(monkeypatch, content, grade,
-                                                 severity):
+async def test_llm_meaning_analysis_parses_grade(monkeypatch, content, grade):
     monkeypatch.setattr(
         llm_invoke_module,
         "llm",
@@ -495,9 +733,9 @@ async def test_llm_meaning_analysis_parses_grade(monkeypatch, content, grade,
     )
 
     payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
-    assert payload["count"] == severity
-    assert payload[grade.value] == {"count": 1}
+    assert payload == {"status": "evaluated", "grade": grade.value}
     assert "error_message" not in payload
+    assert "count" not in payload
 
 
 @pytest.mark.asyncio
@@ -513,8 +751,9 @@ async def test_llm_meaning_analysis_invalid_output(monkeypatch):
     )
 
     payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
-    assert payload["count"] == 0
+    assert payload["status"] == "skipped"
     assert payload["error_message"]
+    assert "count" not in payload
 
 
 @pytest.mark.asyncio
@@ -522,8 +761,8 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     async def fake_meaning(doc, ast, sandbox):
         return {
             RuleTypeEnum.MEANING_ANALYSIS.value: {
-                "count": 1,
-                MeaningGradeEnum.B.value: {"count": 1},
+                "status": "evaluated",
+                "grade": MeaningGradeEnum.B.value,
             }
         }
 
@@ -532,6 +771,14 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
 
     monkeypatch.setattr(agent_service, "llm_meaning_analysis", fake_meaning)
     monkeypatch.setattr(agent_service, "llm_comment_", fake_comment)
+    monkeypatch.setattr(
+        agent_service,
+        "doc_parsing",
+        lambda doc_id, code_id: {
+            "full_text": "5 总结\n这是总结",
+            "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        },
+    )
     monkeypatch.setattr(
         agent_service, "AST_validation", lambda code_id: {"ast_error": {"count": 0}}
     )
@@ -543,7 +790,7 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     state = {
         "basic": {"id": 1, "doc_id": 1, "code_id": 1, "topic_id": 1},
         "teacher_config": TEACHER_CONFIG,
-        "word_parsing_return": {"contents": {"总结": "这是总结"}},
+        "word_parsing_return": {},
         "ast_validation_return": {},
         "sandbox_validation_return": {},
         "meaning_validation_return": {},
@@ -555,8 +802,17 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     payload = result["meaning_validation_return"][
         RuleTypeEnum.MEANING_ANALYSIS.value
     ]
-    assert payload["count"] == 1
-    assert payload[MeaningGradeEnum.B.value] == {"count": 1}
+    assert payload == {
+        "status": "evaluated",
+        "grade": MeaningGradeEnum.B.value,
+    }
+    meaning_entry = next(
+        entry for entry in result["output"]["report"]["entries"]
+        if entry["rule"] == RuleTypeEnum.MEANING_ANALYSIS.value
+    )
+    assert meaning_entry["count"] == 1
+    assert meaning_entry["de_level"] == 1
+    assert meaning_entry["max_level"] == 2
     # 语义权重 10%，B 档扣一半 → 95 分
     assert result["output"]["score"] == 95
     assert result["llm_comment"] == "测试评语"

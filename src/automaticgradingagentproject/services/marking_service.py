@@ -1,67 +1,540 @@
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from automaticgradingagentproject.core.enums.import_issue_enum import (
+    ImportIssueCategoryEnum,
+    ImportIssueReasonEnum,
+)
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
-from automaticgradingagentproject.core.exception import RuleNotFound, TopicNotFound
+from automaticgradingagentproject.core.enums.student_source_enum import (
+    StudentSourceEnum,
+)
+from automaticgradingagentproject.core.exception import (
+    ImportIssueNotFound,
+    RuleNotFound,
+    StudentNameMismatch,
+    StudentOwnedByOtherTeacher,
+    TopicNotFound,
+)
 from automaticgradingagentproject.core.hash import _sha256
 from automaticgradingagentproject.core.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     RULE_TYPE_META,
+    SCORING_RULE_TYPES,
     SYSTEM_RULE_NAMES,
     normalize_rule_type,
     validate_rule_weights,
 )
-from automaticgradingagentproject.core.save_upload_file import SavedUpload
-from automaticgradingagentproject.models import marking, user
+from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
+from automaticgradingagentproject.core.score import GUARANTEED_SCORE
+from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
+from automaticgradingagentproject.models import marking
+from automaticgradingagentproject.models.import_issue import ImportIssue
+from automaticgradingagentproject.models.student import Student
 from automaticgradingagentproject.repositories import markingdao
+from automaticgradingagentproject.repositories.importissuedao import ImportIssueDao
+
+logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    """naive UTC，保留微秒；与 SQLite CURRENT_TIMESTAMP 同一时间基准。"""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _get_or_create_student(
+    db: Session,
+    teacher_id: int,
+    student_id: str,
+    student_name: str,
+    *,
+    source: StudentSourceEnum = StudentSourceEnum.MANUAL,
+) -> Student:
+    """按学号查学生档案；不存在则挂到当前老师名下。
+
+    学号全局唯一。已被其他老师建档时拒绝，避免静默抢占；
+    teacher_id 为空（迁移遗留）时由当前老师认领。
+
+    source=BATCH 时批量导入的包名视为系统权威：库中来源为 manual 的档案
+    静默更新姓名并升级为 batch；来源已是 batch 且姓名不同，才判姓名冲突。
+    单份上传保持 source=MANUAL，不覆盖库中姓名。
+    """
+    student_id = (student_id or "").strip()
+    student_name = (student_name or "").strip()
+    if not student_id or not student_name:
+        raise ValueError("学号和姓名不能为空")
+
+    student = db.execute(
+        select(Student).where(Student.student_id == student_id)
+    ).scalar_one_or_none()
+    if student is None:
+        student = Student(
+            student_id=student_id,
+            name=student_name,
+            teacher_id=teacher_id,
+            source=source.value,
+        )
+        db.add(student)
+        db.flush()
+        return student
+
+    if student.teacher_id is not None and student.teacher_id != teacher_id:
+        raise StudentOwnedByOtherTeacher(student_id)
+    if student.teacher_id is None:
+        student.teacher_id = teacher_id
+
+    if source is StudentSourceEnum.BATCH:
+        current = student.source or StudentSourceEnum.MANUAL.value
+        if current == StudentSourceEnum.BATCH.value:
+            if student.name.strip() != student_name:
+                raise StudentNameMismatch(
+                    student.student_id, student.name, student_name
+                )
+        else:
+            student.name = student_name
+            student.source = StudentSourceEnum.BATCH.value
+    return student
+
+
+def record_issue(
+    db: Session,
+    *,
+    teacher_id: int,
+    topic_id: int,
+    reason: ImportIssueReasonEnum,
+    student_id: str | None,
+    student_name: str | None,
+    source_name: str,
+    message: str,
+) -> ImportIssue:
+    """按 (teacher_id, topic_id, dedupe_key) 原子 upsert 一条导入问题。
+
+    重复出现时更新类别/原因/说明与 last_seen_at，并清空 resolved_at
+    重新激活；first_seen_at 只在首次插入时写。
+    """
+    reason = ImportIssueReasonEnum(reason)
+    sid = (student_id or "").strip() or None
+    sname = (student_name or "").strip() or None
+    src = (source_name or "").strip() or "unknown"
+    dedupe_key = sid if sid else f"file:{src}"
+    now = _utcnow()
+
+    values = {
+        "teacher_id": teacher_id,
+        "topic_id": topic_id,
+        "category": reason.category.value,
+        "reason": reason.value,
+        "student_id": sid,
+        "student_name": sname,
+        "source_name": src,
+        "dedupe_key": dedupe_key,
+        "message": message or reason.value,
+        "first_seen_at": now,
+        "last_seen_at": now,
+    }
+    stmt = (
+        sqlite_insert(ImportIssue)
+        .values(**values)
+        .on_conflict_do_update(
+            index_elements=["teacher_id", "topic_id", "dedupe_key"],
+            set_={
+                "category": values["category"],
+                "reason": values["reason"],
+                "student_name": values["student_name"],
+                "source_name": values["source_name"],
+                "message": values["message"],
+                "last_seen_at": now,
+                "resolved_at": None,
+            },
+        )
+    )
+    db.execute(stmt)
+    db.flush()
+    return db.execute(
+        select(ImportIssue)
+        .where(
+            ImportIssue.teacher_id == teacher_id,
+            ImportIssue.topic_id == topic_id,
+            ImportIssue.dedupe_key == dedupe_key,
+        )
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+
+
+def _persist_issue(
+    db: Session,
+    *,
+    teacher_id: int,
+    topic_id: int,
+    unit: StudentUnit,
+    reason: ImportIssueReasonEnum | None,
+    message: str | None,
+) -> ImportIssue | None:
+    """尽力而为地落库问题：写失败只记日志，不影响批量整体返回。"""
+    if reason is None:
+        return None
+    try:
+        issue = record_issue(
+            db,
+            teacher_id=teacher_id,
+            topic_id=topic_id,
+            reason=reason,
+            student_id=unit.student_id or None,
+            student_name=unit.student_name or None,
+            source_name=unit.source_name,
+            message=message or reason.value,
+        )
+        db.commit()
+        return issue
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "导入问题落库失败 student_id=%s source_name=%s reason=%s",
+            unit.student_id,
+            unit.source_name,
+            reason.value,
+        )
+        return None
+
+
+def _latest_row(db: Session, model, student_id: str, topic_id: int):
+    return db.execute(
+        select(model)
+        .where(model.student_id == student_id, model.topic_id == topic_id)
+        .order_by(model.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
 
 
 def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
-                             user_id: str, topic_id: int, db: Session):
-    """上传word文档和源代码
+                             teacher_id: int, student_id: str,
+                             student_name: str, topic_id: int, db: Session):
+    """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
 
     Args:
         document (SavedUpload): word文档的落盘结果（绝对路径 + 原始文件名）
         source_code (SavedUpload): 源代码的落盘结果（绝对路径 + 原始文件名）
-        user_id (str): 使用者id/学号
+        teacher_id (int): 当前老师，用于学生档案归属
+        student_id (str): 学号
+        student_name (str): 学生姓名（仅建档时使用）
         topic_id (int): 对应的专题
         db (Session): 数据库会话
 
     Returns:
-        doc.id(int) code.id(int): 文档id和源码id
+        {"doc_id": int, "code_id": int, "overwritten": bool}
     """
-    # 姓名只查一次，供 LLMComment 使用
-    stmt = select(user.User.name).where(user.User.user_id == user_id)
-    student_name = db.execute(stmt).scalar()
-    if student_name is None:
-        raise ValueError(f"用户 {user_id} 不存在，无法确定学生姓名")
+    if markingdao.TopicDao(db).get(topic_id) is None:
+        raise TopicNotFound(topic_id)
 
-    doc = marking.Document(
-     word_doc=document.path,
-     file_name=document.file_name,
-     content_hash=_sha256(document.path),
-     user_id=user_id,
-     topic_id=topic_id,
+    overwritten = False
+    old_paths: list[str] = []
+
+    # 一次事务：学生档案、作业行与评论行要么全部落库，要么全部回滚
+    try:
+        student = _get_or_create_student(
+            db, teacher_id, student_id, student_name
+        )
+        canonical_id = student.student_id
+        canonical_name = student.name
+
+        # 优先复用最新一条关联完整的批阅记录；找不到时再分别找可复用的作业行，
+        # 以便修复“评论行还在但作业行被删”的残缺数据。
+        comment_row = db.execute(
+            select(marking.LLMComment)
+            .where(
+                marking.LLMComment.student_id == canonical_id,
+                marking.LLMComment.topic_id == topic_id,
+                marking.LLMComment.document_id.in_(select(marking.Document.id)),
+                marking.LLMComment.code_id.in_(select(marking.Code.id)),
             )
-    code = marking.Code(
+            .order_by(marking.LLMComment.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if comment_row is None:
+            comment_row = db.execute(
+                select(marking.LLMComment)
+                .where(
+                    marking.LLMComment.student_id == canonical_id,
+                    marking.LLMComment.topic_id == topic_id,
+                )
+                .order_by(marking.LLMComment.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+        doc_row = (
+            db.get(marking.Document, comment_row.document_id)
+            if comment_row is not None else None
+        )
+        code_row = (
+            db.get(marking.Code, comment_row.code_id)
+            if comment_row is not None else None
+        )
+        if doc_row is None:
+            doc_row = _latest_row(db, marking.Document, canonical_id, topic_id)
+        if code_row is None:
+            code_row = _latest_row(db, marking.Code, canonical_id, topic_id)
+
+        overwritten = any(
+            row is not None for row in (comment_row, doc_row, code_row)
+        )
+
+        if doc_row is None:
+            doc_row = marking.Document(
+                word_doc=document.path,
+                file_name=document.file_name,
+                content_hash=_sha256(document.path),
+                student_id=canonical_id,
+                topic_id=topic_id,
+            )
+            db.add(doc_row)
+            db.flush()
+        else:
+            old_paths.append(doc_row.word_doc)
+            doc_row.word_doc = document.path
+            doc_row.file_name = document.file_name
+            doc_row.content_hash = _sha256(document.path)
+            doc_row.student_id = canonical_id
+            doc_row.topic_id = topic_id
+
+        if code_row is None:
+            code_row = marking.Code(
                 source_code=source_code.path,
                 file_name=source_code.file_name,
                 content_hash=_sha256(source_code.path),
-                user_id=user_id,
+                student_id=canonical_id,
                 topic_id=topic_id,
             )
+            db.add(code_row)
+            db.flush()
+        else:
+            old_paths.append(code_row.source_code)
+            code_row.source_code = source_code.path
+            code_row.file_name = source_code.file_name
+            code_row.content_hash = _sha256(source_code.path)
+            code_row.student_id = canonical_id
+            code_row.topic_id = topic_id
 
-    # 一次事务：doc/code/llm_comment 要么全部落库，要么全部回滚
+        doc_id, code_id = doc_row.id, code_row.id
+
+        if comment_row is None:
+            db.add(marking.LLMComment(
+                student_name=canonical_name,
+                student_id=canonical_id,
+                document_id=doc_id,
+                code_id=code_id,
+                topic_id=topic_id,
+                comment="",
+            ))
+        else:
+            comment_row.student_name = canonical_name
+            comment_row.student_id = canonical_id
+            comment_row.document_id = doc_id
+            comment_row.code_id = code_id
+            comment_row.topic_id = topic_id
+            # 重新上交后旧结果全部作废（包括 AI 快照），等待重新批阅。
+            comment_row.comment = ""
+            comment_row.score = None
+            comment_row.ai_comment = None
+            comment_row.ai_score = None
+            comment_row.error_message = None
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    # 提交成功后才删旧文件，避免回滚后数据指向不存在的路径。
+    new_paths = {document.path, source_code.path}
+    for path in old_paths:
+        if not path or path in new_paths:
+            continue
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("旧作业文件删除失败: %s", path)
+
+    return {"doc_id": doc_id, "code_id": code_id, "overwritten": overwritten}
+
+
+def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
+                 teacher_id: int) -> dict:
+    """批量导入一个专题下的学生作业 zip。
+
+    每个学生独立事务：某个学生失败只回滚该生并清理已落盘文件，不影响其他人。
+    学生档案归属当前老师；已被其他老师建档的学号该生失败。
+
+    逐项问题按 A/B/C/D 落库到 import_issue。问题写在学生事务结束之后
+    并立即提交，避免后一个学生的 rollback 抹掉前面的问题记录；整批级
+    失败（坏 zip、条目/体积超限、专题不存在）在循环前抛出，不落库。
+    """
+    if markingdao.TopicDao(db).get(topic_id) is None:
+        raise TopicNotFound(topic_id)
+
+    units = parse_batch(zip_bytes)
+    items: list[dict] = []
+    imported = skipped = failed = 0
+    issue_counts = {"A": 0, "B": 0, "C": 0, "D": 0}
+
+    def persist(unit: StudentUnit,
+                reason: ImportIssueReasonEnum | None,
+                message: str | None) -> None:
+        issue = _persist_issue(
+            db,
+            teacher_id=teacher_id,
+            topic_id=topic_id,
+            unit=unit,
+            reason=reason,
+            message=message,
+        )
+        if issue is not None and reason is not None:
+            issue_counts[reason.category.value] += 1
+
+    for unit in units:
+        if unit.skip_reason:
+            reason = unit.issue_reason or ImportIssueReasonEnum.SYSTEM_ERROR
+            item = _batch_item(
+                unit, "skipped", unit.skip_reason, reason_enum=reason
+            )
+            skipped += 1
+            items.append(item)
+            persist(unit, reason, item["reason"])
+            continue
+
+        try:
+            item, reason = _import_unit(db, unit, topic_id, teacher_id)
+        except StudentNameMismatch as exc:
+            db.rollback()
+            reason = ImportIssueReasonEnum.NAME_MISMATCH
+            item = _batch_item(unit, "failed", str(exc), reason_enum=reason)
+            failed += 1
+            items.append(item)
+            persist(unit, reason, item["reason"])
+            continue
+        except StudentOwnedByOtherTeacher as exc:
+            db.rollback()
+            reason = ImportIssueReasonEnum.OWNER_CONFLICT
+            item = _batch_item(unit, "failed", str(exc), reason_enum=reason)
+            failed += 1
+            items.append(item)
+            persist(unit, reason, item["reason"])
+            continue
+        except Exception as exc:
+            db.rollback()
+            reason = ImportIssueReasonEnum.SYSTEM_ERROR
+            item = _batch_item(
+                unit,
+                "failed",
+                f"{type(exc).__name__}: {exc}",
+                reason_enum=reason,
+            )
+            failed += 1
+            items.append(item)
+            persist(unit, reason, item["reason"])
+            continue
+
+        if item["status"] == "failed":
+            failed += 1
+        elif item["status"] == "skipped":
+            skipped += 1
+        else:
+            imported += 1
+        items.append(item)
+        persist(unit, reason, item["reason"])
+
+    return {
+        "total": len(units),
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+        "issue_counts": issue_counts,
+        "items": items,
+    }
+
+
+def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
+                 teacher_id: int) -> tuple[dict, ImportIssueReasonEnum | None]:
+    """导入单个学生；返回 (item, 需要落库的问题原因)。
+
+    失败时抛异常由 upload_batch 统一处理。问题行不在本函数的事务内写，
+    以免 rollback 时被一起抹掉。
+    """
+    docx = unit.docx
+    if docx is None:
+        reason = ImportIssueReasonEnum.MISSING_REPORT
+        return (
+            _batch_item(
+                unit, "skipped", "没有可用的 .docx 报告", reason_enum=reason
+            ),
+            reason,
+        )
+
+    saved_paths: list[str] = []
     try:
-        db.add_all([doc, code])
+        # 先做归属校验：即使是“已导入”的跳过分支，也不能让其他老师
+        # 绕过“学号已被其他老师建档”的检查。
+        student = _get_or_create_student(
+            db,
+            teacher_id,
+            unit.student_id,
+            unit.student_name,
+            source=StudentSourceEnum.BATCH,
+        )
+
+        already = db.execute(
+            select(marking.Document.id).where(
+                marking.Document.student_id == unit.student_id,
+                marking.Document.topic_id == topic_id,
+            )
+        ).first()
+        if already is not None:
+            # 持久化可能的认领/补档与姓名升级，避免留在未提交的会话里。
+            db.commit()
+            reason = ImportIssueReasonEnum.EXIST_FILE
+            return (
+                _batch_item(
+                    unit, "skipped", "该生该专题已导入", reason_enum=reason
+                ),
+                reason,
+            )
+
+        doc_saved = save_bytes(docx.data, docx.original_name)
+        saved_paths.append(doc_saved.path)
+
+        if unit.source is not None:
+            src_saved = save_bytes(unit.source.data, unit.source.original_name)
+        else:
+            unit.notes.append("没有可用的 .cpp 源码，已生成空源码占位")
+            # 只交报告的学生：逐生生成空源码占位，保证仍可批阅。
+            stem = Path(docx.original_name).stem
+            src_saved = save_bytes(b"", f"{stem}.cpp")
+        saved_paths.append(src_saved.path)
+
+        document = marking.Document(
+            word_doc=doc_saved.path,
+            file_name=doc_saved.file_name,
+            content_hash=_sha256(doc_saved.path),
+            student_id=student.student_id,
+            topic_id=topic_id,
+        )
+        code = marking.Code(
+            source_code=src_saved.path,
+            file_name=src_saved.file_name,
+            content_hash=_sha256(src_saved.path),
+            student_id=student.student_id,
+            topic_id=topic_id,
+        )
+        db.add_all([document, code])
         db.flush()  # 拿到 doc.id / code.id
         db.add(marking.LLMComment(
-            student_name=student_name,
-            student_id=user_id,
-            document_id=doc.id,
+            student_name=student.name,
+            student_id=student.student_id,
+            document_id=document.id,
             code_id=code.id,
             topic_id=topic_id,
             comment="",
@@ -69,8 +542,89 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
         db.commit()
     except Exception:
         db.rollback()
+        for path in saved_paths:
+            Path(path).unlink(missing_ok=True)
         raise
-    return {"doc_id":doc.id,"code_id":code.id}
+
+    if unit.source is None:
+        reason = ImportIssueReasonEnum.MISSING_SOURCE
+    elif unit.extra_files:
+        reason = ImportIssueReasonEnum.EXTRA_FILES
+    else:
+        reason = None
+    return (
+        _batch_item(
+            unit, "imported", None, document.id, code.id, reason_enum=reason
+        ),
+        reason,
+    )
+
+
+def _batch_item(unit: StudentUnit, status: str, reason: str | None,
+                doc_id: int | None = None, code_id: int | None = None,
+                reason_enum: ImportIssueReasonEnum | None = None) -> dict:
+    parts = [part for part in (reason, "；".join(unit.notes)) if part]
+    return {
+        "student_id": unit.student_id,
+        "student_name": unit.student_name,
+        "status": status,
+        "reason": "；".join(parts) or None,
+        "category": reason_enum.category.value if reason_enum else None,
+        "reason_code": reason_enum.value if reason_enum else None,
+        "doc_id": doc_id,
+        "code_id": code_id,
+    }
+
+
+def list_import_issues(
+    db: Session,
+    teacher_id: int,
+    *,
+    topic_id: int | None = None,
+    category: ImportIssueCategoryEnum | None = None,
+    reason_code: ImportIssueReasonEnum | None = None,
+    include_resolved: bool = False,
+    page: int = 1,
+    size: int = 20,
+) -> dict:
+    """按老师隔离地分页查询导入问题清单。"""
+    filters = [ImportIssue.teacher_id == teacher_id]
+    if topic_id is not None:
+        filters.append(ImportIssue.topic_id == topic_id)
+    if category is not None:
+        filters.append(ImportIssue.category == category.value)
+    if reason_code is not None:
+        filters.append(ImportIssue.reason == reason_code.value)
+    if not include_resolved:
+        filters.append(ImportIssue.resolved_at.is_(None))
+
+    stmt = select(ImportIssue).where(*filters)
+    count_stmt = select(func.count()).select_from(ImportIssue).where(*filters)
+    total = db.scalar(count_stmt) or 0
+    items = list(
+        db.scalars(
+            stmt.order_by(
+                ImportIssue.last_seen_at.desc(), ImportIssue.id.desc()
+            )
+            .offset((page - 1) * size)
+            .limit(size)
+        ).all()
+    )
+    return {"total": total, "page": page, "size": size, "items": items}
+
+
+def ignore_import_issue(
+    db: Session, teacher_id: int, issue_id: int
+) -> ImportIssue:
+    """忽略一条导入问题；非本人或不存在时抛出 ImportIssueNotFound。"""
+    issue = ImportIssueDao(db).get(issue_id)
+    if issue is None or issue.teacher_id != teacher_id:
+        raise ImportIssueNotFound(issue_id)
+    if issue.resolved_at is None:
+        issue.resolved_at = _utcnow()
+        db.commit()
+        db.refresh(issue)
+    return issue
 
 
 def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|None=None):
@@ -85,6 +639,8 @@ def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|N
     Returns:
         topic.id(int): 创建的专题的id
     """
+    if total_score is None or total_score <= GUARANTEED_SCORE:
+        raise ValueError(f"专题总分必须大于保底分 {GUARANTEED_SCORE}")
     topic_repo = markingdao.TopicDao(db)
     topic = marking.Topic(
         name=name,
@@ -95,7 +651,7 @@ def insert_topic(db:Session,name:str,description:str|None=None,total_score:int|N
         # add() 会 flush，因此可以拿到自增 id，并在同一事务里生成 6 行固定规则。
         topic = topic_repo.add(topic)
         rule_repo = markingdao.RuleDao(db)
-        for rule_type in RuleTypeEnum:
+        for rule_type in SCORING_RULE_TYPES:
             rule_repo.add(
                 marking.Rule(
                     name=rule_type.value,
@@ -171,6 +727,9 @@ def update_topic(db:Session, topic_id: int, **fields) -> marking.Topic:
     Returns:
         marking.Topic: 返回整个专题对象
     """
+    total_score = fields.get("total_score")
+    if total_score is not None and total_score <= GUARANTEED_SCORE:
+        raise ValueError(f"专题总分必须大于保底分 {GUARANTEED_SCORE}")
     topic_repo = markingdao.TopicDao(db)
     topic = topic_repo.update(topic_id, **fields)
     if topic is None:
@@ -299,12 +858,14 @@ def get_topics(db:Session,page: int = 1, size: int = 20):
          "items":topics
     }
 
-def _student_names(db: Session, user_ids: set[str]) -> dict[str, str]:
-    """按 user_id 批量查姓名；列表分页只需要一次查询。"""
-    if not user_ids:
+def _student_names(db: Session, student_ids: set[str]) -> dict[str, str]:
+    """按学号批量查姓名；列表分页只需要一次查询。"""
+    if not student_ids:
         return {}
     rows = db.execute(
-        select(user.User.user_id, user.User.name).where(user.User.user_id.in_(user_ids))
+        select(Student.student_id, Student.name).where(
+            Student.student_id.in_(student_ids)
+        )
     ).all()
     return dict(rows)
 
@@ -313,13 +874,13 @@ def get_page_doc(db:Session,page:int = 1,size:int =20):
      doc_repo = markingdao.DocumentDao(db)
      total = doc_repo.count()
      docs = doc_repo.list_all(page,size,order_by=marking.Document.id.desc())
-     names = _student_names(db, {d.user_id for d in docs})
+     names = _student_names(db, {d.student_id for d in docs})
      items = [{
           "id": d.id,
           # 历史行没有原始文件名，回退为磁盘 basename
           "file_name": d.file_name or Path(d.word_doc).name,
-          "user_id": d.user_id,
-          "student_name": names.get(d.user_id),
+          "student_id": d.student_id,
+          "student_name": names.get(d.student_id),
           "topic_id": d.topic_id,
           "created_at": d.created_at,
      } for d in docs]
@@ -333,12 +894,12 @@ def get_page_code(db:Session,page:int = 1,size:int =20):
      code_repo = markingdao.CodeDao(db)
      total = code_repo.count()
      codes = code_repo.list_all(page,size,order_by=marking.Code.id.desc())
-     names = _student_names(db, {c.user_id for c in codes})
+     names = _student_names(db, {c.student_id for c in codes})
      items = [{
           "id": c.id,
           "file_name": c.file_name or Path(c.source_code).name,
-          "user_id": c.user_id,
-          "student_name": names.get(c.user_id),
+          "student_id": c.student_id,
+          "student_name": names.get(c.student_id),
           "topic_id": c.topic_id,
           "created_at": c.created_at,
      } for c in codes]
@@ -497,9 +1058,12 @@ def delete_topic(db:Session,topic_id:int)->dict:
     for rule in rules:
         rule_repo.delete(rule)
 
-    # 同样显式清理该专题下的批阅结果。
+    # 同样显式清理该专题下的批阅结果与导入问题清单。
     db.execute(
         delete(marking.LLMComment).where(marking.LLMComment.topic_id == topic_id)
+    )
+    db.execute(
+        delete(ImportIssue).where(ImportIssue.topic_id == topic_id)
     )
 
     topic_repo.delete(topic)

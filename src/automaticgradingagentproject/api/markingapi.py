@@ -25,6 +25,7 @@ from automaticgradingagentproject.core.exception import (
 )
 from automaticgradingagentproject.core.rule_types import rule_type_items
 from automaticgradingagentproject.core.save_upload_file import save_upload_file
+from automaticgradingagentproject.core.student_filename import parse_student_identity
 from automaticgradingagentproject.core.zip_importer import MAX_UPLOAD_BYTES
 from automaticgradingagentproject.models.teacher import Teacher
 from automaticgradingagentproject.schemas import markingschemas
@@ -44,20 +45,21 @@ def upload(db: Annotated[Session, Depends(get_db)],
            current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
            document: Annotated[UploadFile, File()],
            source_code: Annotated[UploadFile, File()],
-           topic_id: int = Form(...),
-           student_id: str = Form(...),
-           student_name: str = Form(...)):
-    """老师上传单个学生的报告与源码；学号/姓名必填，新学生自动建档。"""
+           topic_id: int = Form(...)):
+    """老师上传单个学生的报告与源码；姓名/学号从文件名解析，新学生自动建档。"""
     document_saved = save_upload_file(document)
     source_saved = None
     try:
+        # 报告文件名优先，失败再由源码文件名兜底；解析失败尚未落盘源码。
+        # identity 需要向 service 传递两个字段，直接从结构体读取，避免更多临时变量。
+        identity = parse_student_identity(document.filename, source_code.filename)
         source_saved = save_upload_file(source_code)
         return marking_service.upload_document_and_code(
             document_saved,
             source_saved,
             current_teacher.id,
-            student_id,
-            student_name,
+            identity.student_id,
+            identity.name,
             topic_id,
             db,
         )

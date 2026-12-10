@@ -5,17 +5,16 @@ import unicodedata
 from automaticgradingagentproject.core.enums.format_error_enum import DocFormatCheck
 from automaticgradingagentproject.core.enums.meaning_grade_enum import MeaningGradeEnum
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
-from automaticgradingagentproject.core.rule_types import (
+from automaticgradingagentproject.core.score.rule_types import (
     RULE_TYPE_META,
     SCORING_RULE_TYPES,
 )
-from automaticgradingagentproject.core.score_policy import (
+from automaticgradingagentproject.core.score.score_policy import (
     decide_level,
     max_level_for,
 )
 
 _FORMAT_CHECK_LABELS = {
-    DocFormatCheck.FILE_NAMING.value: "文件命名",
     DocFormatCheck.LINE_SPACING.value: "行间距",
     DocFormatCheck.PAGE_NUMBER_FORMAT.value: "页码格式",
 }

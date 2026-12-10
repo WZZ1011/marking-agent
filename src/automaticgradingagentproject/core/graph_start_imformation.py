@@ -3,12 +3,18 @@ from sqlalchemy.orm import Session
 
 from automaticgradingagentproject.core import exception
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
-from automaticgradingagentproject.core.rule_types import (
+from automaticgradingagentproject.core.score.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     validate_rule_weights,
 )
-from automaticgradingagentproject.core.score import GUARANTEED_SCORE
-from automaticgradingagentproject.models.marking import Code, Document, LLMComment, Rule, Topic
+from automaticgradingagentproject.core.score.score import GUARANTEED_SCORE
+from automaticgradingagentproject.models.marking import (
+    Code,
+    Document,
+    LLMComment,
+    Rule,
+    Topic,
+)
 from automaticgradingagentproject.repositories import markingdao
 
 #获取老师配置，那么需要获取权重和总分

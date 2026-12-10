@@ -120,8 +120,8 @@ def _meaning_decision(payload: dict) -> LevelDecision:
 
 RULE_SCORE_POLICIES: dict[RuleTypeEnum, RuleScorePolicy] = {
     RuleTypeEnum.FORMAT_ERROR: RuleScorePolicy(
-        max_level=3,
-        decide=lambda payload: _count_decision(payload, max_level=3),
+        max_level=2,
+        decide=lambda payload: _count_decision(payload, max_level=2),
     ),
     RuleTypeEnum.CHAPTER_MISSING: RuleScorePolicy(
         max_level=3,

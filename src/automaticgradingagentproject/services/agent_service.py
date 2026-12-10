@@ -27,7 +27,7 @@ from automaticgradingagentproject.core.llm_invoke import (
 from automaticgradingagentproject.core.sandbox.validation_service import (
     sandbox_runing_validation,
 )
-from automaticgradingagentproject.core.score import (
+from automaticgradingagentproject.core.score.score import (
     GUARANTEED_SCORE,
     parse_final_score,
     score_report,

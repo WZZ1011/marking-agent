@@ -16,7 +16,6 @@ from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.enums.sandbox_status_enum import (
     SandboxExecutionStatus,
 )
-from automaticgradingagentproject.core.score.rule_types import RULE_TYPE_META
 
 load_dotenv()
 llm=init_chat_model("deepseek:deepseek-chat", temperature=0)
@@ -166,32 +165,6 @@ def _report_prompt(report: dict) -> str:
                 )
         lines.append("")
 
-    code_consistency = report.get("code_consistency")
-    if isinstance(code_consistency, dict):
-        label = RULE_TYPE_META[RuleTypeEnum.REPORT_CODE_MATCH]["label"]
-        lines.append("【仅供参考，不参与评分】")
-        checked = code_consistency.get("checked") is True
-        count = code_consistency.get("count") or 0
-        if not checked:
-            lines.append(
-                f"- {label}：未完成核对（可能与源码读取或文档/源码配对有关），"
-                "仅供参考，不参与评分。"
-            )
-        elif count:
-            lines.append(
-                f"- {label}：发现 {_score_text(count)} 处代码片段与源码不一致，"
-                "仅供参考，不参与评分。"
-            )
-        else:
-            lines.append(
-                f"- {label}：已核对，未发现代码片段与源码不一致，"
-                "仅供参考，不参与评分。"
-            )
-        messages = _render_messages(code_consistency.get("messages"))
-        if messages:
-            lines.append(f"  详情：{messages}")
-        lines.append("")
-
     chapters = report.get("chapters")
     if isinstance(chapters, list) and chapters:
         normalized = []
@@ -212,9 +185,7 @@ def _report_prompt(report: dict) -> str:
         "如果明细里有权重为 0 的命中项，说明发现了问题但未扣分，不要编造其他问题。",
         "5. 纯文本，不要 Markdown；用序号和空行分隔；语气像老师，简洁明了，最后鼓励并总结。",
         "6. 同一份报告必须使用相同的扣分明细；可以改变措辞，但不能改变事实和数字。",
-        "7. 【仅供参考，不参与评分】中的代码一致性信息只能作为参考提醒，"
-        "不得写成扣分项，不得计入扣分合计，也不得据此改变最终得分。",
-        "8. 保底分是系统规则，不是额外奖励；不得把保底分写成加分项，"
+        "7. 保底分是系统规则，不是额外奖励；不得把保底分写成加分项，"
         "也不得自行加回分数或改写最终得分。",
     ])
     return "\n".join(lines)

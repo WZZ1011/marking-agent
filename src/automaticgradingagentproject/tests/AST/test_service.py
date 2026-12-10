@@ -31,7 +31,7 @@ def test_configured_rules_follow_submission_topic(tmp_path, monkeypatch):
                 db.add(Code(id=i, source_code=str(path.resolve()), content_hash=str(i), student_id="test", topic_id=topic))
             for name in [R.TOPIC1_NO_STD_SORT.name, R.TOPIC1_NO_STD_SORT.value, "format_error"]:
                 db.add(Rule(name=name, weight=1, topic_id=82))
-            db.add(Code(id=4, source_code=str(c_path), content_hash="c", user_id="test", topic_id=81))
+            db.add(Code(id=4, source_code=str(c_path), content_hash="c", student_id="test", topic_id=81))
             for rule in (R.TOPIC1_NO_STD_SORT, R.TOPIC1_REQUIRE_SELF_LINEAR_LIST):
                 db.add(Rule(name=rule.value, weight=1, topic_id=81))
             for topic, fixture, rule in [(91, "topic2.cpp", R.TOPIC2_REQUIRE_AVL_NODE_STRUCT),

@@ -191,24 +191,6 @@ def _chapter_missing_note(count: int | float, applied: int,
     return note
 
 
-def _code_consistency(word_parsing_return: dict) -> dict | None:
-    """报告与代码一致性只做展示，不产生扣分。"""
-    payload = word_parsing_return.get(RuleTypeEnum.REPORT_CODE_MATCH)
-    if payload is None:
-        payload = word_parsing_return.get(RuleTypeEnum.REPORT_CODE_MATCH.value)
-    if not isinstance(payload, dict):
-        return None
-
-    count = payload.get("count", 0)
-    if isinstance(count, bool) or not isinstance(count, (int, float)):
-        count = 0
-    return {
-        "checked": payload.get("checked") is True,
-        "count": count,
-        "messages": _as_list(payload.get("messages")),
-    }
-
-
 def _base_entry(rule: RuleTypeEnum, weight: dict,
                 deductible_score: float) -> dict:
     meta = RULE_TYPE_META.get(rule, {})
@@ -491,10 +473,6 @@ def score_report(
         "total_deduction": total_deduction,
         "total_deduction_text": _format_points(total_deduction),
         "chapters": chapters,
-        "code_consistency": (
-            _code_consistency(word_parsing_return)
-            if isinstance(word_parsing_return, dict) else None
-        ),
         "entries": ordered_entries,
     }
 

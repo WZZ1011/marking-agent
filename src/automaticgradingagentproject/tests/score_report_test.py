@@ -44,11 +44,6 @@ def sample_materials():
                 "error_message": None,
             },
         },
-        RuleTypeEnum.REPORT_CODE_MATCH: {
-            "count": 1,
-            "checked": True,
-            "messages": [],
-        },
         "contents": {
             "功能分析": "SECRET_REPORT_BODY",
             "总结": "SECRET_SUMMARY",
@@ -124,20 +119,15 @@ def test_score_report_matches_score_and_records_entries():
     report = score_report(WEIGHTS, 100, word, ast, sandbox, meaning)
 
     assert report["final_score"] == score_(WEIGHTS, 100, word, ast, sandbox, meaning)
-    assert report["final_score"] == 72
-    assert report["final_score_text"] == "72"
-    assert report["total_deduction"] == 28
-    assert report["total_deduction_text"] == "28"
+    assert report["final_score"] == 69
+    assert report["final_score_text"] == "69"
+    assert report["total_deduction"] == 31
+    assert report["total_deduction_text"] == "31"
     assert report["total_score"] - report["total_deduction"] == report["final_score"]
 
     assert [entry["rule"] for entry in report["entries"]] == [
         rule.value for rule in SCORING_RULE_TYPES
     ]
-    assert report["code_consistency"] == {
-        "checked": True,
-        "count": 1,
-        "messages": [],
-    }
 
     entries = entries_by_rule(report)
     for entry in report["entries"]:
@@ -147,9 +137,9 @@ def test_score_report_matches_score_and_records_entries():
     assert entries["format_error"]["status"] == "deducted"
     assert entries["format_error"]["applied"] == 2
     assert entries["format_error"]["de_level"] == 2
-    assert entries["format_error"]["max_level"] == 3
-    assert entries["format_error"]["deducted_points_text"] == "6.67"
-    assert entries["format_error"]["items"][0]["name"] == "文件命名"
+    assert entries["format_error"]["max_level"] == 2
+    assert entries["format_error"]["deducted_points_text"] == "10"
+    assert entries["format_error"]["items"][0]["name"] == "file_naming"
 
     assert entries["chapter_missing"]["status"] == "deducted"
     assert entries["chapter_missing"]["count"] == 1
@@ -202,8 +192,8 @@ def test_score_report_guaranteed_score_scales_complete_submission():
     assert report["deductible_score"] == 40
     assert report["deductible_score_text"] == "40"
     assert report["submission_complete"] is True
-    assert report["total_deduction"] == 11
-    assert report["final_score"] == 89
+    assert report["total_deduction"] == 13
+    assert report["final_score"] == 87
     assert report["total_score"] - report["total_deduction"] == report["final_score"]
     assert sum(entry["max_points"] for entry in report["entries"]) == pytest.approx(40)
 
@@ -320,7 +310,9 @@ def test_calculation_deduction_uses_level_scale_and_clamps(de_level, expected):
 
 def test_score_report_floors_float_drift_to_integer():
     weights = {
-        RuleTypeEnum.FORMAT_ERROR: 5,
+        # max_level=2 后，为了让“累计扣分恰好越过整数”的浮点漂移场景仍然成立，
+        # 用 10/3 的权重让 1 级扣分仍为 5/3。
+        RuleTypeEnum.FORMAT_ERROR: 10 / 3,
         RuleTypeEnum.CHAPTER_MISSING: 5,
         RuleTypeEnum.AST_ERROR: 55,
         RuleTypeEnum.RUNNING_NO_RESULT: 5,
@@ -423,44 +415,6 @@ def test_score_report_marks_unreported_modules_unavailable():
     assert "report_code_match" not in entries
 
 
-def test_score_report_report_code_match_is_display_only():
-    payload = {
-        "count": 2,
-        "checked": True,
-        "messages": ["代码片段与源码不一致：x"],
-    }
-    report = score_report(
-        WEIGHTS, 100,
-        {RuleTypeEnum.REPORT_CODE_MATCH: payload}, {}, {}, {},
-    )
-
-    assert report["final_score"] == 100
-    assert report["total_deduction"] == 0
-    assert all(
-        entry["rule"] != "report_code_match" for entry in report["entries"]
-    )
-    assert report["code_consistency"] == {
-        "checked": True,
-        "count": 2,
-        "messages": ["代码片段与源码不一致：x"],
-    }
-
-
-def test_score_report_unchecked_code_consistency_is_not_deducted():
-    report = score_report(
-        WEIGHTS, 100,
-        {RuleTypeEnum.REPORT_CODE_MATCH: {"count": 0, "checked": False}},
-        {}, {}, {},
-    )
-
-    assert report["final_score"] == 100
-    assert report["code_consistency"] == {
-        "checked": False,
-        "count": 0,
-        "messages": [],
-    }
-
-
 @pytest.mark.parametrize(
     ("grade", "applied", "letter", "status"),
     [
@@ -530,9 +484,9 @@ def test_build_comment_prompt_uses_report_and_hides_contents():
         word, ast, sandbox, meaning, report["final_score"], report
     )
 
-    assert "最终得分：72" in prompt
-    assert "扣分合计：28" in prompt
-    assert "格式错误：扣 6.67 分" in prompt
+    assert "最终得分：69" in prompt
+    assert "扣分合计：31" in prompt
+    assert "格式错误：扣 10 分" in prompt
     assert "章节缺失：扣 3.33 分" in prompt
     assert "未参与评分" in prompt
     assert "不得自行计算" in prompt
@@ -540,11 +494,7 @@ def test_build_comment_prompt_uses_report_and_hides_contents():
     assert "缺失章节：总结" in prompt
     assert "功能与设计" in prompt
     assert "缺失 1 章，按 1 级扣分（上限 3 级）" in prompt
-    assert "等级上限 3，按 2 级计扣" in prompt
-    assert "【仅供参考，不参与评分】" in prompt
-    assert "报告与代码一致性：发现 1 处代码片段与源码不一致" in prompt
-    assert "报告与代码一致性：扣" not in prompt
-    assert "不得写成扣分项" in prompt
+    assert "等级上限 2，按 2 级计扣" in prompt
     assert "SECRET_REPORT_BODY" not in prompt
     assert "SECRET_SUMMARY" not in prompt
 

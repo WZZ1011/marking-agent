@@ -12,7 +12,7 @@ from sqlalchemy import (
 from sqlalchemy.sql import func
 
 from automaticgradingagentproject.core.database import Base
-from automaticgradingagentproject.core.rule_types import SYSTEM_RULE_NAMES
+from automaticgradingagentproject.core.score.rule_types import SYSTEM_RULE_NAMES
 
 # 数据库只允许系统定义的规则名：顶层评分类型 + AstRuleEnum 的名称/值。
 # AST 模块仍通过 Rule.name 读取规则，因此 AST 行必须继续允许写入。

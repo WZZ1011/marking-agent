@@ -5,8 +5,8 @@ from automaticgradingagentproject.core.enums.format_error_enum import DocFormatC
 from automaticgradingagentproject.core.enums.meaning_grade_enum import MeaningGradeEnum
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.llm_invoke import build_comment_prompt
-from automaticgradingagentproject.core.rule_types import SCORING_RULE_TYPES
-from automaticgradingagentproject.core.score import (
+from automaticgradingagentproject.core.score.rule_types import SCORING_RULE_TYPES
+from automaticgradingagentproject.core.score.score import (
     _floored_final_score,
     calculation_deduction,
     score_,

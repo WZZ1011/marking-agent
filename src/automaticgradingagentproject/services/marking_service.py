@@ -23,7 +23,8 @@ from automaticgradingagentproject.core.exception import (
     TopicNotFound,
 )
 from automaticgradingagentproject.core.hash import _sha256
-from automaticgradingagentproject.core.rule_types import (
+from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
+from automaticgradingagentproject.core.score.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     RULE_TYPE_META,
     SCORING_RULE_TYPES,
@@ -31,8 +32,7 @@ from automaticgradingagentproject.core.rule_types import (
     normalize_rule_type,
     validate_rule_weights,
 )
-from automaticgradingagentproject.core.save_upload_file import SavedUpload, save_bytes
-from automaticgradingagentproject.core.score import GUARANTEED_SCORE
+from automaticgradingagentproject.core.score.score import GUARANTEED_SCORE
 from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
 from automaticgradingagentproject.models import marking
 from automaticgradingagentproject.models.import_issue import ImportIssue

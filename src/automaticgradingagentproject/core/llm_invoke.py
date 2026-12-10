@@ -16,7 +16,7 @@ from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.enums.sandbox_status_enum import (
     SandboxExecutionStatus,
 )
-from automaticgradingagentproject.core.rule_types import RULE_TYPE_META
+from automaticgradingagentproject.core.score.rule_types import RULE_TYPE_META
 
 load_dotenv()
 llm=init_chat_model("deepseek:deepseek-chat", temperature=0)

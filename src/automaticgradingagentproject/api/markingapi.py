@@ -23,8 +23,8 @@ from automaticgradingagentproject.core.exception import (
     ImportIssueNotFound,
     TopicNotFound,
 )
-from automaticgradingagentproject.core.rule_types import rule_type_items
 from automaticgradingagentproject.core.save_upload_file import save_upload_file
+from automaticgradingagentproject.core.score.rule_types import rule_type_items
 from automaticgradingagentproject.core.student_filename import parse_student_identity
 from automaticgradingagentproject.core.zip_importer import MAX_UPLOAD_BYTES
 from automaticgradingagentproject.models.teacher import Teacher

@@ -8,7 +8,7 @@ from automaticgradingagentproject.api.markingapi import insert_rule
 from automaticgradingagentproject.core.database import Base
 from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.graph_start_imformation import get_teacher_config
-from automaticgradingagentproject.core.rule_types import (
+from automaticgradingagentproject.core.score.rule_types import (
     ALLOWED_RULE_TYPE_VALUES,
     RULE_TYPE_META,
     SCORING_RULE_TYPES,

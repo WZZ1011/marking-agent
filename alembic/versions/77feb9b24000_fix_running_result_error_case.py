@@ -21,7 +21,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-from automaticgradingagentproject.core.rule_types import SYSTEM_RULE_NAMES
+from automaticgradingagentproject.core.score.rule_types import SYSTEM_RULE_NAMES
 
 
 # revision identifiers, used by Alembic.

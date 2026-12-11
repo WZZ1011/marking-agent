@@ -170,17 +170,13 @@ def _chapter_items(payload: dict) -> list[dict]:
     ]
 
 
-def _chapter_missing_note(count: int | float, applied: int,
+def _chapter_missing_note(count: int | float,
                           review: dict | None = None) -> str:
-    """章节缺失按分档扣分，说明文案不能沿用“命中数 / 上限”的通用写法。"""
+    """章节缺失按分档扣分；说明只保留学生可读的事实，不暴露内部等级。"""
     if count <= 0:
         note = "未发现缺失章节"
     else:
-        max_level = max_level_for(RuleTypeEnum.CHAPTER_MISSING)
-        note = (
-            f"缺失 {_format_points(count)} 章，"
-            f"按 {applied} 级扣分（上限 {max_level} 级）"
-        )
+        note = f"缺失 {_format_points(count)} 章"
     if isinstance(review, dict):
         recovered = review.get("recovered")
         if isinstance(recovered, list) and recovered:
@@ -202,6 +198,8 @@ def _base_entry(rule: RuleTypeEnum, weight: dict,
         #身份
         "rule": rule.value,
         "label": meta.get("label", rule.value),
+        # 学生向名称：默认与模块名一致，评分模块可按上下文覆盖（如编译检查）。
+        "comment_label": meta.get("label", rule.value),
         "description": meta.get("description", ""),
 
         "count": None,
@@ -224,6 +222,8 @@ def _base_entry(rule: RuleTypeEnum, weight: dict,
         "details": {},
         "grade": None,
         "checked": None,
+        # False 表示该条目只参与计分对账，不进入学生评语。
+        "comment_visible": True,
     }
 
 
@@ -237,6 +237,11 @@ def _format_note(rule: RuleTypeEnum, count: int | float, applied: int,
     if count > max_level:
         return f"共 {count} 项，达到上限，按 {max_level} 项扣分"
     return f"共 {count} 项，未超过上限 {max_level} 项"
+
+
+def _compile_note(count: int | float) -> str:
+    """无测试用例时沙箱只做编译检查，说明只描述编译结果。"""
+    return "代码未能通过编译" if count > 0 else "代码编译通过"
 
 
 def score_report(
@@ -267,6 +272,11 @@ def score_report(
 
     entries: dict[RuleTypeEnum, dict] = {}
     deduction = 0
+    # 沙箱是否带测试用例；字段缺失（旧 payload）时为 None，保持旧口径。
+    have_testcase = (
+        sandbox_validation_return.get("have_testcase")
+        if isinstance(sandbox_validation_return, dict) else None
+    )
 
     def entry_for(rule: RuleTypeEnum) -> dict:
         if rule not in entries:
@@ -278,7 +288,8 @@ def score_report(
                messages: list[str] | None = None, review: dict | None = None,
                skip_reason: str | None = None, details: dict | None = None,
                grade: str | None = None, checked: object = None,
-               legacy_count: int | float | None = None) -> None:
+               legacy_count: int | float | None = None,
+               comment_visible: bool = True) -> None:
         nonlocal deduction
         entry = entry_for(rule)
         entry["count"] = (
@@ -296,6 +307,7 @@ def score_report(
         entry["details"] = details or {}
         entry["grade"] = grade
         entry["checked"] = checked
+        entry["comment_visible"] = comment_visible
 
         before = deduction
         if status != "skipped":
@@ -331,7 +343,6 @@ def score_report(
                     status="deducted" if decision.de_level > 0 else "ok",
                     note=_chapter_missing_note(
                         decision.legacy_count or 0,
-                        decision.de_level,
                         review,
                     ),
                     items=_chapter_items(value),
@@ -356,6 +367,9 @@ def score_report(
                 )
 
     if isinstance(sandbox_validation_return, dict):
+        # 底层契约：无测试用例时 running_result_error 节点本应缺失；
+        # 这里只防御"声明无用例却仍带节点"的自相矛盾 payload。
+        # 字段缺失或非 False 时保持旧口径，按 count 正常计分。
         for key, value in sandbox_validation_return.items():
             if not isinstance(value, dict):
                 continue
@@ -368,7 +382,18 @@ def score_report(
                     ),
                     "error_message": _as_text(value.get("error_message")),
                 }
-                if decision.skipped:
+                if have_testcase:
+                    # 有测试用例分支暂不实现：整条规则不参与评分，避免沿用无测试
+                    # 用例的 count 口径误扣（此时编译失败也暂不扣分）。
+                    record(
+                        RuleTypeEnum.RUNNING_NO_RESULT, value, 0,
+                        status="skipped",
+                        note="检测到测试用例，该分支尚未实现，本模块暂不参与评分",
+                        skip_reason="有测试用例分支尚未实现",
+                        details=details,
+                        legacy_count=decision.legacy_count,
+                    )
+                elif decision.skipped:
                     record(
                         RuleTypeEnum.RUNNING_NO_RESULT, value, 0,
                         status="skipped",
@@ -381,30 +406,39 @@ def score_report(
                     record(
                         RuleTypeEnum.RUNNING_NO_RESULT, value, decision.de_level,
                         status="deducted" if decision.de_level > 0 else "ok",
-                        note=_format_note(
-                            RuleTypeEnum.RUNNING_NO_RESULT,
-                            decision.legacy_count or 0,
-                            decision.de_level,
+                        note=(
+                            _compile_note(decision.legacy_count or 0)
+                            if have_testcase is False
+                            else _format_note(
+                                RuleTypeEnum.RUNNING_NO_RESULT,
+                                decision.legacy_count or 0,
+                                decision.de_level,
+                            )
                         ),
                         details=details,
                         legacy_count=decision.legacy_count,
                     )
             elif key == RuleTypeEnum.RUNNING_RESULT_ERROR:
-                decision = decide_level(RuleTypeEnum.RUNNING_RESULT_ERROR, value)
-                record(
-                    RuleTypeEnum.RUNNING_RESULT_ERROR, value, decision.de_level,
-                    status="deducted" if decision.de_level > 0 else "ok",
-                    note=(
-                        f"共 {decision.legacy_count or 0} 项，"
-                        f"按 {decision.de_level} 次计扣；"
-                        f"pass_rate 仅展示，不参与计分"
-                    ),
-                    details={
-                        "pass_rate": value.get("pass_rate"),
-                        "average_run_time": value.get("average_run_time"),
-                    },
-                    legacy_count=decision.legacy_count,
-                )
+                if have_testcase is False:
+                    record(
+                        RuleTypeEnum.RUNNING_RESULT_ERROR, value, 0,
+                        status="skipped",
+                        note="没有测试用例，本模块不参与评分",
+                        skip_reason="没有测试用例",
+                        comment_visible=False,
+                    )
+                else:
+                    decision = decide_level(RuleTypeEnum.RUNNING_RESULT_ERROR, value)
+                    record(
+                        RuleTypeEnum.RUNNING_RESULT_ERROR, value, decision.de_level,
+                        status="deducted" if decision.de_level > 0 else "ok",
+                        note=f"共 {decision.legacy_count or 0} 项结果与预期不符",
+                        details={
+                            "pass_rate": value.get("pass_rate"),
+                            "average_run_time": value.get("average_run_time"),
+                        },
+                        legacy_count=decision.legacy_count,
+                    )
 
     if isinstance(meaning_validation_return, dict):
         for key, value in meaning_validation_return.items():
@@ -433,8 +467,7 @@ def score_report(
                         RuleTypeEnum.MEANING_ANALYSIS, value, decision.de_level,
                         status="deducted" if decision.de_level > 0 else "ok",
                         note=(
-                            f"{grade_info[0] if grade_info else '?'} 档：{grade_note}，"
-                            f"按 {decision.de_level} 级计扣"
+                            f"{grade_info[0] if grade_info else '?'} 档：{grade_note}"
                         ),
                         items=(
                             [{"name": grade_info[0], "count": 1,
@@ -447,7 +480,21 @@ def score_report(
 
     # 没有上报的规则补占位条目，避免评语把缺失模块当成满分。
     for rule in SCORING_RULE_TYPES:
-        entry_for(rule)
+        entry = entry_for(rule)
+        if have_testcase is False and rule == RuleTypeEnum.RUNNING_RESULT_ERROR:
+            # 没有测试用例时该规则恒不参与评分，也不应出现在评语里。
+            entry["status"] = "skipped"
+            entry["de_level"] = 0
+            entry["applied"] = 0
+            entry["note"] = "没有测试用例，本模块不参与评分"
+            entry["skip_reason"] = "没有测试用例"
+            entry["comment_visible"] = False
+
+    if have_testcase is False:
+        # 无测试用例时沙箱只做编译检查，学生看到的名字应更直观。
+        compile_entry = entries.get(RuleTypeEnum.RUNNING_NO_RESULT)
+        if compile_entry is not None:
+            compile_entry["comment_label"] = "编译检查"
 
     ordered_entries = [entries[rule] for rule in SCORING_RULE_TYPES]
     # 逐项扣分保留未取整值（entries[].deducted_points），仅最终得分取整。

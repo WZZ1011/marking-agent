@@ -148,8 +148,7 @@ def test_score_report_matches_score_and_records_entries():
     assert entries["chapter_missing"]["deducted_points_text"] == "3.33"
     assert entries["chapter_missing"]["review"]["recovered"] == ["功能与设计"]
     assert entries["chapter_missing"]["note"] == (
-        "缺失 1 章，按 1 级扣分（上限 3 级）；"
-        "章节复核已恢复：功能与设计"
+        "缺失 1 章；章节复核已恢复：功能与设计"
     )
 
     assert "report_code_match" not in entries
@@ -177,6 +176,112 @@ def test_score_report_matches_score_and_records_entries():
     assert entries["meaning_analysis"]["count"] == 1
     assert entries["meaning_analysis"]["de_level"] == 1
     assert entries["meaning_analysis"]["max_level"] == 2
+
+
+def test_score_report_skips_running_result_error_without_testcase():
+    sandbox = {
+        "have_testcase": False,
+        "running_result_error": {
+            "count": 1,
+            "pass_rate": "0%",
+            "average_run_time": "0ms",
+        },
+    }
+
+    report = score_report(
+        {RuleTypeEnum.RUNNING_RESULT_ERROR: 25}, 100, {}, {}, sandbox, {}
+    )
+
+    entry = entries_by_rule(report)["running_result_error"]
+    assert entry["status"] == "skipped"
+    assert entry["de_level"] == 0
+    assert entry["deducted_points"] == 0
+    assert entry["skip_reason"] == "没有测试用例"
+    assert entry["comment_visible"] is False
+    assert report["final_score"] == 100
+
+
+def test_score_report_scores_running_result_error_with_testcase():
+    sandbox = {
+        "have_testcase": True,
+        "running_result_error": {
+            "count": 1,
+            "pass_rate": "0%",
+            "average_run_time": "0ms",
+        },
+    }
+
+    report = score_report(
+        {RuleTypeEnum.RUNNING_RESULT_ERROR: 25}, 100, {}, {}, sandbox, {}
+    )
+
+    entry = entries_by_rule(report)["running_result_error"]
+    assert entry["status"] == "deducted"
+    assert entry["de_level"] == 1
+    assert entry["deducted_points_text"] == "25"
+    assert report["final_score"] == 75
+
+
+def test_score_report_no_testcase_hides_only_running_result_error():
+    sandbox = {
+        "have_testcase": False,
+        "running_no_result": {
+            "count": 1,
+            "compilation_error_message": ["undefined reference to `main'"],
+            "error_message": [],
+        },
+    }
+
+    report = score_report(
+        {RuleTypeEnum.RUNNING_NO_RESULT: 20}, 100, {}, {}, sandbox, {}
+    )
+    entries = entries_by_rule(report)
+
+    compile_entry = entries["running_no_result"]
+    assert compile_entry["status"] == "deducted"
+    assert compile_entry["deducted_points"] == 20
+    assert compile_entry["comment_visible"] is True
+    assert compile_entry["comment_label"] == "编译检查"
+    assert compile_entry["note"] == "代码未能通过编译"
+
+    result_entry = entries["running_result_error"]
+    assert result_entry["status"] == "skipped"
+    assert result_entry["deducted_points"] == 0
+    assert result_entry["comment_visible"] is False
+    assert report["final_score"] == 80
+
+    prompt = build_comment_prompt(
+        {}, {}, sandbox, {}, report["final_score"], report
+    )
+    assert "编译检查：扣 20 分" in prompt
+    assert "代码未能通过编译" in prompt
+    assert "运行无结果" not in prompt
+    assert "运行结果错误" not in prompt
+
+
+def test_score_report_compile_passed_note():
+    sandbox = {
+        "have_testcase": False,
+        "running_no_result": {
+            "count": 0,
+            "compilation_error_message": None,
+            "error_message": [],
+        },
+    }
+
+    report = score_report(
+        {RuleTypeEnum.RUNNING_NO_RESULT: 20}, 100, {}, {}, sandbox, {}
+    )
+    entry = entries_by_rule(report)["running_no_result"]
+
+    assert entry["status"] == "ok"
+    assert entry["note"] == "代码编译通过"
+    assert entry["comment_label"] == "编译检查"
+
+    prompt = build_comment_prompt(
+        {}, {}, sandbox, {}, report["final_score"], report
+    )
+    assert "编译检查：未扣分" in prompt
 
 
 def test_score_report_guaranteed_score_scales_complete_submission():
@@ -378,7 +483,7 @@ def test_score_report_chapter_missing_buckets(count, level, points_text, status)
     if count == 0:
         assert entry["note"] == "未发现缺失章节"
     else:
-        assert entry["note"] == f"缺失 {count} 章，按 {level} 级扣分（上限 3 级）"
+        assert entry["note"] == f"缺失 {count} 章"
 
 
 def test_score_report_chapter_missing_count_is_authoritative():
@@ -396,7 +501,7 @@ def test_score_report_chapter_missing_count_is_authoritative():
     assert entry["count"] == 4
     assert entry["de_level"] == 2
     assert len(entry["items"]) == 1
-    assert entry["note"].startswith("缺失 4 章，按 2 级扣分")
+    assert entry["note"].startswith("缺失 4 章")
 
 
 def test_score_report_marks_unreported_modules_unavailable():
@@ -493,8 +598,10 @@ def test_build_comment_prompt_uses_report_and_hides_contents():
     assert "章节复核已恢复" in prompt
     assert "缺失章节：总结" in prompt
     assert "功能与设计" in prompt
-    assert "缺失 1 章，按 1 级扣分（上限 3 级）" in prompt
-    assert "等级上限 2，按 2 级计扣" in prompt
+    assert "缺失 1 章" in prompt
+    assert "计分方式：" not in prompt
+    assert "等级上限 2" not in prompt
+    assert "按 2 级计扣" not in prompt
     assert "SECRET_REPORT_BODY" not in prompt
     assert "SECRET_SUMMARY" not in prompt
 
@@ -542,6 +649,45 @@ def test_build_comment_prompt_weight_zero_is_explained():
     assert report["entries"][0]["status"] == "deducted"
     assert report["entries"][0]["deducted_points"] == 0
     assert "权重为 0" in prompt
+
+
+def test_build_comment_prompt_lists_internal_term_glossary():
+    word, ast, sandbox, meaning = sample_materials()
+    report = score_report(WEIGHTS, 100, word, ast, sandbox, meaning)
+
+    prompt = build_comment_prompt(
+        word, ast, sandbox, meaning, report["final_score"], report
+    )
+
+    assert "【术语对照（内部标识只用于对账，禁止出现在评语中）】" in prompt
+    assert "- topic1.no_std_sort = 禁止调用系统排序函数" in prompt
+    assert "- topic1.require_self_heap_sort = 必须自行实现堆排序" in prompt
+    assert "- file_naming = 文件命名（学号-姓名）" in prompt
+    assert "禁止照抄" in prompt
+
+
+def test_build_comment_prompt_omits_zero_count_details():
+    word = {
+        RuleTypeEnum.FORMAT_ERROR: {
+            "count": 0,
+            DocFormatCheck.FILE_NAMING: {"count": 0, "messages": []},
+            DocFormatCheck.LINE_SPACING: {"count": 0, "messages": []},
+            DocFormatCheck.PAGE_NUMBER_FORMAT: {"count": 0, "messages": []},
+        }
+    }
+    ast = {
+        RuleTypeEnum.AST_ERROR.value: {
+            "count": 0,
+            "topic1.no_std_sort": {"count": 0},
+        }
+    }
+    weights = {RuleTypeEnum.FORMAT_ERROR: 10, RuleTypeEnum.AST_ERROR: 10}
+    report = score_report(weights, 100, word, ast, {}, {})
+
+    prompt = build_comment_prompt(word, ast, {}, {}, report["final_score"], report)
+
+    assert "×0" not in prompt
+    assert "【术语对照（内部标识只用于对账，禁止出现在评语中）】" not in prompt
 
 
 def test_build_comment_prompt_legacy_strips_contents():

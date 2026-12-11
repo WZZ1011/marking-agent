@@ -32,12 +32,76 @@ def _score_text(value: object) -> str:
     return str(value)
 
 
+# 内部标识 → 中文术语表，只用于提示词中的术语对照，不改变报告数据结构。
+_INTERNAL_TERM_LABELS: dict[str, str] = {
+    # AST 子规则（key 用枚举值，避免手写字符串出错）
+    AstRuleEnum.TOPIC1_NO_STD_SORT.value:
+        "禁止调用系统排序函数（如 std::sort、qsort），必须自行实现排序",
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_LINEAR_LIST.value:
+        "必须自行实现线性表（顺序表或链表）",
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_QUICK_SORT.value:
+        "必须自行实现快速排序",
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_HEAP_SORT.value:
+        "必须自行实现堆排序",
+    AstRuleEnum.TOPIC2_REQUIRE_TERM_STRUCT.value:
+        "必须定义词条结构体",
+    AstRuleEnum.TOPIC2_REQUIRE_BST_NODE_STRUCT.value:
+        "必须定义二叉排序树（BST）节点结构",
+    AstRuleEnum.TOPIC2_REQUIRE_AVL_NODE_STRUCT.value:
+        "必须定义平衡二叉树（AVL）节点结构",
+    AstRuleEnum.TOPIC2_REQUIRE_AVL_BALANCE_MAINTENANCE.value:
+        "AVL 树必须维护平衡因子/高度",
+    AstRuleEnum.TOPIC2_NO_STD_MAP_AS_CORE.value:
+        "禁止用 std::map / std::set 替代 BST/AVL 的核心实现",
+    AstRuleEnum.TOPIC3_REQUIRE_ADJACENCY_LIST.value:
+        "必须使用邻接表存储图",
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_DIJKSTRA.value:
+        "必须自行实现 Dijkstra 算法",
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_QUICK_SORT.value:
+        "必须自行实现快速排序",
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_MERGE_SORT.value:
+        "必须自行实现归并排序",
+    AstRuleEnum.TOPIC3_NO_STD_SORT.value:
+        "禁止用系统排序函数替代自行实现",
+    # 文档格式子项（补上未翻译的 file_naming，另两项用于兼容旧值）
+    DocFormatCheck.FILE_NAMING.value: "文件命名（学号-姓名）",
+    DocFormatCheck.LINE_SPACING.value: "行间距（1.25 倍）",
+    DocFormatCheck.PAGE_NUMBER_FORMAT.value: "页码格式（小五号、Times New Roman、靠右）",
+}
+
+
+def _is_zero_count(item: dict) -> bool:
+    count = item.get("count")
+    return (
+        isinstance(count, (int, float))
+        and not isinstance(count, bool)
+        and count == 0
+    )
+
+
+def _glossary_lines(entries: list[dict]) -> list[str]:
+    """只返回本次报告中实际命中（count>0）的内部标识对照行。"""
+    used: list[str] = []
+    for entry in entries:
+        for item in entry.get("items") or []:
+            if not isinstance(item, dict) or _is_zero_count(item):
+                continue
+            name = item.get("name")
+            if (
+                isinstance(name, str)
+                and name in _INTERNAL_TERM_LABELS
+                and name not in used
+            ):
+                used.append(name)
+    return [f"- {name} = {_INTERNAL_TERM_LABELS[name]}" for name in used]
+
+
 def _render_items(items: object) -> str:
     if not isinstance(items, list):
         return ""
     parts = []
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or _is_zero_count(item):
             continue
         name = item.get("label") or item.get("name")
         if not name:
@@ -88,10 +152,27 @@ def _render_entry_details(entry: dict) -> str:
     return "；".join(parts)
 
 
+def _entry_label(entry: dict) -> str:
+    """评语中显示的模块名：优先学生向名称，缺失时回退到原模块名。"""
+    return str(
+        entry.get("comment_label")
+        or entry.get("label")
+        or entry.get("rule")
+        or "评分模块"
+    )
+
+
 def _report_prompt(report: dict) -> str:
     entries = report.get("entries")
     if not isinstance(entries, list):
         entries = []
+    else:
+        # comment_visible=False 的条目只参与计分对账，不进入学生评语。
+        entries = [
+            entry for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("comment_visible", True) is not False
+        ]
 
     deducted = [e for e in entries if isinstance(e, dict) and e.get("status") == "deducted"]
     ok = [e for e in entries if isinstance(e, dict) and e.get("status") == "ok"]
@@ -126,13 +207,8 @@ def _report_prompt(report: dict) -> str:
         lines.append("【扣分明细（评语中的数字必须原样引用）】")
         for index, entry in enumerate(deducted, 1):
             lines.append(
-                f"{index}. {entry.get('label')}：扣 "
+                f"{index}. {_entry_label(entry)}：扣 "
                 f"{entry.get('deducted_points_text') or _score_text(entry.get('deducted_points'))} 分"
-            )
-            lines.append(
-                f"   计分方式：权重 {entry.get('weight_percent')}%，"
-                f"等级上限 {entry.get('max_level')}，"
-                f"按 {entry.get('de_level')} 级计扣。"
             )
             if entry.get("note"):
                 lines.append(f"   说明：{entry['note']}")
@@ -149,7 +225,7 @@ def _report_prompt(report: dict) -> str:
     if ok:
         lines.append("【未扣分】")
         for entry in ok:
-            lines.append(f"- {entry.get('label')}：未扣分。")
+            lines.append(f"- {_entry_label(entry)}：未扣分。")
         lines.append("")
 
     pending = skipped + unavailable
@@ -158,10 +234,10 @@ def _report_prompt(report: dict) -> str:
         for entry in pending:
             if entry.get("status") == "skipped":
                 reason = entry.get("skip_reason") or entry.get("note") or "未参与评分"
-                lines.append(f"- {entry.get('label')}：未参与评分（{reason}）。")
+                lines.append(f"- {_entry_label(entry)}：未参与评分（{reason}）。")
             else:
                 lines.append(
-                    f"- {entry.get('label')}：未提供该模块结果，未参与评分。"
+                    f"- {_entry_label(entry)}：未提供该模块结果，未参与评分。"
                 )
         lines.append("")
 
@@ -176,6 +252,12 @@ def _report_prompt(report: dict) -> str:
         lines.append("、".join(normalized))
         lines.append("")
 
+    glossary = _glossary_lines(entries)
+    if glossary:
+        lines.append("【术语对照（内部标识只用于对账，禁止出现在评语中）】")
+        lines.extend(glossary)
+        lines.append("")
+
     lines.extend([
         "【写作要求】",
         "1. 先写最终得分与总分，再按扣分明细逐条写：问题、扣了多少分、改进建议。",
@@ -187,6 +269,12 @@ def _report_prompt(report: dict) -> str:
         "6. 同一份报告必须使用相同的扣分明细；可以改变措辞，但不能改变事实和数字。",
         "7. 保底分是系统规则，不是额外奖励；不得把保底分写成加分项，"
         "也不得自行加回分数或改写最终得分。",
+        "8. 评语面向学生，必须把系统内部标识（英文单词、下划线、点号等，"
+        "如 topic1.no_std_sort、file_naming、format_error）翻译成中文教学表述；"
+        "【术语对照】中的标识一律不得原样出现在评语里，表中未列出的标识也要用中文解释，"
+        "禁止照抄。",
+        "9. 评语中不得出现“按 X 级计扣”“等级上限”“计分方式”等系统内部计分术语；"
+        "只说明具体问题、实际扣了多少分和改进建议。",
     ])
     return "\n".join(lines)
 

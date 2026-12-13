@@ -439,8 +439,9 @@ async def test_graph_reconsider_recovers_chapter_and_runs_meaning_once(monkeypat
     assert chapter["count"] == 1
     assert chapter["missing"] == ["总结"]
     assert "系统包含录入" in result["word_parsing_return"]["contents"]["功能与设计"]
-    # 权重 10%，max_level=3，1 个缺失映射到 de_level=1，扣 10/3 分。
-    assert result["output"]["score"] == 96
+    # 权重 10%，max_level=3，1 个缺失映射到 de_level=1，
+    # 在 40 分可扣总额中扣 40/3 分 → 98。
+    assert result["output"]["score"] == 98
     assert result["output"]["report"]["final_score"] == result["output"]["score"]
     # barrier 生效：语义分析只执行一次，且拿到复核后的契约。
     assert len(meaning_calls) == 1
@@ -482,8 +483,8 @@ async def test_graph_skips_reconsider_without_full_text(monkeypatch):
     result = await agent_service.graph.ainvoke(graph_state())
 
     reconsider.assert_not_awaited()
-    # count=2 映射到 de_level=1，扣 10/3 分。
-    assert result["output"]["score"] == 96
+    # count=2 映射到 de_level=1，在 40 分可扣总额中扣 40/3 分 → 98。
+    assert result["output"]["score"] == 98
     assert len(meaning_calls) == 1
 
 
@@ -507,5 +508,6 @@ async def test_graph_reconsider_failure_keeps_score(monkeypatch):
     chapter = result["word_parsing_return"][CHAPTER_MISSING]
     assert chapter["count"] == 2
     assert chapter["review"]["error_message"] == "模型超时"
-    assert result["output"]["score"] == 96
+    # count=2 映射到 de_level=1，在 40 分可扣总额中扣 40/3 分 → 98。
+    assert result["output"]["score"] == 98
     assert len(meaning_calls) == 1

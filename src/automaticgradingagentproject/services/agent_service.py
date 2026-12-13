@@ -1,6 +1,5 @@
 import logging
 import math
-from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import func, select, update
@@ -41,23 +40,6 @@ from automaticgradingagentproject.models.marking import (
 from automaticgradingagentproject.repositories.markingdao import LLMCommentDao
 
 logger=logging.getLogger(__name__)
-
-
-def _is_non_empty_file(path: str | None) -> bool:
-    """文件存在且内容非空；缺失/不可读属于正常的“未提交完整”。"""
-    if not path:
-        return False
-    try:
-        candidate = Path(path)
-        return candidate.is_file() and candidate.stat().st_size > 0
-    except OSError:
-        return False
-
-
-def _submission_complete(doc_path: str | None,
-                         code_path: str | None) -> bool:
-    """至少提交一份非空文档和一份非空源码才算完整。"""
-    return _is_non_empty_file(doc_path) and _is_non_empty_file(code_path)
 
 
 class State(TypedDict):
@@ -181,15 +163,11 @@ async def meaning_analysis(state:State):
     )
     return {"meaning_validation_return": answer}
 def scoring(state:State):
-    basic = state.get("basic") or {}
     report = score_report(
         state["teacher_config"]["weights"], state["teacher_config"]["total_score"],
         state["word_parsing_return"], state["ast_validation_return"],
         state["sandbox_validation_return"], state["meaning_validation_return"],
         guaranteed_score=GUARANTEED_SCORE,
-        submission_complete=_submission_complete(
-            basic.get("doc_path"), basic.get("code_path")
-        ),
     )
     return {"output": {"score": report["final_score"], "report": report}}
 async def llm_comment(state:State):
@@ -241,12 +219,8 @@ graph = builder.compile()
 
 
 
-def _basic_from_comment(row: LLMComment, document: Document | None = None,
-                        code: Code | None = None) -> dict:
-    """把 LLMComment 转成图启动所需的 basic 字典。
-
-    文件路径在这里复制成字符串，避免 ORM 属性在 commit 后过期。
-    """
+def _basic_from_comment(row: LLMComment) -> dict:
+    """把 LLMComment 转成图启动所需的 basic 字典。"""
     return {
         "id": row.id,
         "student_name": row.student_name,
@@ -254,8 +228,6 @@ def _basic_from_comment(row: LLMComment, document: Document | None = None,
         "doc_id": row.document_id,
         "code_id": row.code_id,
         "topic_id": row.topic_id,
-        "doc_path": document.word_doc if document is not None else None,
-        "code_path": code.source_code if code is not None else None,
     }
 
 
@@ -389,8 +361,7 @@ async def marking_single(db: Session, llm_comment_id: int):
 
     # 配置先校验，避免回滚后才发现权重不合法。
     teacher_config = get_teacher_config(db, row.topic_id)
-    # 在 commit 让 ORM 属性过期之前把文件路径复制进 basic。
-    basic = _basic_from_comment(row, document, code)
+    basic = _basic_from_comment(row)
     repo = LLMCommentDao(db)
     try:
         # 先回滚该生结果；跑图失败时停在待批，可再次重试。

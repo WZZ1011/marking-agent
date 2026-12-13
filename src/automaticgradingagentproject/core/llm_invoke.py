@@ -190,9 +190,7 @@ def _report_prompt(report: dict) -> str:
         f"最终得分：{report.get('final_score_text') or _score_text(report.get('final_score'))}",
         f"扣分合计：{report.get('total_deduction_text') or _score_text(report.get('total_deduction'))}",
     ]
-    if report.get("submission_complete") is False:
-        lines.append("保底分：未启用（未同时提交非空的报告和源码文件）")
-    elif report.get("guaranteed_score"):
+    if report.get("guaranteed_score"):
         lines.append(
             "保底分："
             f"{report.get('guaranteed_score_text') or _score_text(report.get('guaranteed_score'))}"

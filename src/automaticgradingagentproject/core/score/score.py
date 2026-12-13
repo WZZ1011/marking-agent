@@ -84,20 +84,17 @@ def _format_points(value: float | int | None) -> str:
 
 _SCORE_EPSILON = 1e-9
 
-# 提交完整（文档和源码各至少一份非空文件）时的全局保底分。
+# 全局保底分：总分高于该值时，扣分只在此分值以上的范围内分摊。
 GUARANTEED_SCORE = 60
 
 
-def _effective_guaranteed(guaranteed_score: int, total_score: int,
-                          submission_complete: bool) -> int:
+def _effective_guaranteed(guaranteed_score: int, total_score: int) -> int:
     """计算本次实际生效的保底分。
 
-    提交不完整时不给保底；总分不高于保底分（或保底值为负数/异常大）时
-    也关闭保底，避免出现负的可扣分总额。正常情况下专题总分由
-    配置校验保证大于 ``GUARANTEED_SCORE``。
+    总分不高于保底分（或保底值为负数/异常大）时关闭保底，避免出现负的
+    可扣分总额。正常情况下专题总分由配置校验保证大于
+    ``GUARANTEED_SCORE``。
     """
-    if not submission_complete:
-        return 0
     guaranteed = max(0, int(guaranteed_score))
     if total_score <= guaranteed:
         return 0
@@ -253,7 +250,6 @@ def score_report(
     meaning_validation_return: dict,
     *,
     guaranteed_score: int = 0,
-    submission_complete: bool = True,
 ) -> dict:
     """按与 ``score_`` 完全相同的顺序计算分数，并旁路记录逐项扣分。
 
@@ -262,12 +258,10 @@ def score_report(
     调用前后的差值。最终得分向下取整（epsilon 吸收浮点误差），扣分合计按
     ``total_score - final_score`` 反推；逐项明细保留未取整值。
 
-    提交完整时，各规则只在 ``total_score - effective_guaranteed`` 的范围内
-    分摊扣分；提交不完整或总分不高于保底分时，保底不生效。
+    只要总分高于保底分，各规则就只在 ``total_score - effective_guaranteed``
+    的范围内分摊扣分；总分不高于保底分时，保底不生效。
     """
-    effective_guaranteed = _effective_guaranteed(
-        guaranteed_score, total_score, submission_complete
-    )
+    effective_guaranteed = _effective_guaranteed(guaranteed_score, total_score)
     deductible_score = total_score - effective_guaranteed
 
     entries: dict[RuleTypeEnum, dict] = {}
@@ -514,7 +508,6 @@ def score_report(
         "guaranteed_score_text": _format_points(effective_guaranteed),
         "deductible_score": deductible_score,
         "deductible_score_text": _format_points(deductible_score),
-        "submission_complete": bool(submission_complete),
         "final_score": final_score,
         "final_score_text": _format_points(final_score),
         "total_deduction": total_deduction,
@@ -526,11 +519,9 @@ def score_report(
 
 def score_(weight: dict, total_score: int, word_parsing_return: dict,
            ast_validation_return: dict, sandbox_validation_return: dict,
-           meaning_validation_return: dict, *, guaranteed_score: int = 0,
-           submission_complete: bool = True):
+           meaning_validation_return: dict, *, guaranteed_score: int = 0):
     return score_report(
         weight, total_score, word_parsing_return, ast_validation_return,
         sandbox_validation_return, meaning_validation_return,
         guaranteed_score=guaranteed_score,
-        submission_complete=submission_complete,
     )["final_score"]

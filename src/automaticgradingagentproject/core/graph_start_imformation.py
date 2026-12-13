@@ -75,11 +75,8 @@ def get_basic(db: Session, topic_id: int):
             LLMComment.document_id,
             LLMComment.code_id,
             LLMComment.topic_id,
-            Document.word_doc,
-            Code.source_code,
         )
-        # 关联的作业仍然存在，避免已删除作业的孤儿记录进入批改队列；
-        # 同时带出文件路径，供评分时判定提交是否完整。
+        # 关联的作业仍然存在，避免已删除作业的孤儿记录进入批改队列。
         .join(Document, LLMComment.document_id == Document.id)
         .join(Code, LLMComment.code_id == Code.id)
         .where(
@@ -99,8 +96,6 @@ def get_basic(db: Session, topic_id: int):
               "doc_id":basic[3],
               "code_id":basic[4],
               "topic_id":basic[5],
-              "doc_path":basic[6],
-              "code_path":basic[7],
         })
 
     return basics

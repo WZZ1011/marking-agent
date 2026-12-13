@@ -284,31 +284,30 @@ def test_score_report_compile_passed_note():
     assert "编译检查：未扣分" in prompt
 
 
-def test_score_report_guaranteed_score_scales_complete_submission():
+def test_score_report_guaranteed_score_scales_deduction():
     word, ast, sandbox, meaning = sample_materials()
 
     report = score_report(
         WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=True,
+        guaranteed_score=60,
     )
 
     assert report["guaranteed_score"] == 60
     assert report["guaranteed_score_text"] == "60"
     assert report["deductible_score"] == 40
     assert report["deductible_score_text"] == "40"
-    assert report["submission_complete"] is True
     assert report["total_deduction"] == 13
     assert report["final_score"] == 87
     assert report["total_score"] - report["total_deduction"] == report["final_score"]
     assert sum(entry["max_points"] for entry in report["entries"]) == pytest.approx(40)
 
 
-def test_score_report_complete_submission_cannot_fall_below_guaranteed():
+def test_score_report_cannot_fall_below_guaranteed():
     word, ast, sandbox, meaning = full_deduction_materials()
 
     report = score_report(
         WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=True,
+        guaranteed_score=60,
     )
 
     assert report["guaranteed_score"] == 60
@@ -317,38 +316,13 @@ def test_score_report_complete_submission_cannot_fall_below_guaranteed():
     assert report["final_score"] == 60
 
 
-def test_score_report_incomplete_submission_has_no_guaranteed_floor():
-    word, ast, sandbox, meaning = full_deduction_materials()
-
-    report = score_report(
-        WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=False,
-    )
-
-    assert report["guaranteed_score"] == 0
-    assert report["deductible_score"] == 100
-    assert report["submission_complete"] is False
-    assert report["total_deduction"] == 100
-    assert report["final_score"] == 0
-
-
-def test_score_report_incomplete_submission_without_issues_keeps_full_score():
-    report = score_report(
-        WEIGHTS, 100, {}, {}, {}, {},
-        guaranteed_score=60, submission_complete=False,
-    )
-
-    assert report["guaranteed_score"] == 0
-    assert report["final_score"] == 100
-
-
 @pytest.mark.parametrize("total_score", [0, 50, 60])
 def test_score_report_guaranteed_score_requires_total_above_it(total_score):
     word, ast, sandbox, meaning = full_deduction_materials()
 
     report = score_report(
         WEIGHTS, total_score, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=True,
+        guaranteed_score=60,
     )
 
     assert report["guaranteed_score"] == 0
@@ -358,7 +332,7 @@ def test_score_report_guaranteed_score_requires_total_above_it(total_score):
 def test_score_report_negative_guaranteed_score_is_ignored():
     report = score_report(
         WEIGHTS, 100, {}, {}, {}, {},
-        guaranteed_score=-5, submission_complete=True,
+        guaranteed_score=-5,
     )
 
     assert report["guaranteed_score"] == 0
@@ -368,7 +342,7 @@ def test_score_report_negative_guaranteed_score_is_ignored():
 def test_score_report_oversized_guaranteed_score_is_ignored():
     report = score_report(
         WEIGHTS, 100, {}, {}, {}, {},
-        guaranteed_score=999, submission_complete=True,
+        guaranteed_score=999,
     )
 
     assert report["guaranteed_score"] == 0
@@ -380,7 +354,7 @@ def test_score_passes_guaranteed_arguments():
 
     result = score_(
         WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=True,
+        guaranteed_score=60,
     )
 
     assert result == 60
@@ -610,7 +584,7 @@ def test_build_comment_prompt_shows_applied_guaranteed_score():
     word, ast, sandbox, meaning = sample_materials()
     report = score_report(
         WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=True,
+        guaranteed_score=60,
     )
 
     prompt = build_comment_prompt(
@@ -619,20 +593,6 @@ def test_build_comment_prompt_shows_applied_guaranteed_score():
 
     assert "保底分：60" in prompt
     assert "可扣分总额：40" in prompt
-
-
-def test_build_comment_prompt_reports_disabled_guaranteed_score():
-    word, ast, sandbox, meaning = sample_materials()
-    report = score_report(
-        WEIGHTS, 100, word, ast, sandbox, meaning,
-        guaranteed_score=60, submission_complete=False,
-    )
-
-    prompt = build_comment_prompt(
-        word, ast, sandbox, meaning, report["final_score"], report
-    )
-
-    assert "保底分：未启用" in prompt
 
 
 def test_build_comment_prompt_weight_zero_is_explained():

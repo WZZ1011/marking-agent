@@ -28,8 +28,8 @@ _STUDENT_UNIT_RE = re.compile(
     r"^(?P<student_id>[0-9]{8,12})-(?P<name>.+?)\.zip$", re.IGNORECASE
 )
 _IGNORED_BASENAMES = {".ds_store", "thumbs.db"}
-_SUPPORTED_SOURCE_EXTS = {".cpp"}
-_UNSUPPORTED_EXTS = {".c", ".doc", ".rar"}
+_SUPPORTED_SOURCE_EXTS = {".c", ".cpp"}
+_UNSUPPORTED_EXTS = {".doc", ".rar"}
 
 
 class ZipImportError(ValueError):
@@ -236,7 +236,7 @@ def _build_unit(
     notes: list[str],
 ) -> StudentUnit:
     docx: StudentFile | None = None
-    source: StudentFile | None = None
+    source_candidates: list[tuple[str, bytes]] = []
     extra_files: list[str] = []
     for name, data in files:
         ext = posixpath.splitext(name)[1].lower()
@@ -247,17 +247,15 @@ def _build_unit(
                 extra_files.append(name)
                 notes.append(f"{name}: 多余的报告，只取第一份")
         elif ext in _SUPPORTED_SOURCE_EXTS:
-            if source is None:
-                source = StudentFile(original_name=name, data=data)
-            else:
-                extra_files.append(name)
-                notes.append(f"{name}: 多个源码文件，只取第一个")
+            source_candidates.append((name, data))
         elif ext == ".h":
             notes.append(f"{name}: 头文件，已忽略")
         elif ext in _UNSUPPORTED_EXTS:
             notes.append(f"{name}: 不支持的文件类型，已跳过")
         else:
             notes.append(f"{name}: 未知文件类型，已跳过")
+
+    source = _pick_source(source_candidates, extra_files, notes)
 
     if docx is None:
         return StudentUnit(
@@ -278,6 +276,31 @@ def _build_unit(
         notes=notes,
         extra_files=extra_files,
     )
+
+
+def _pick_source(
+    candidates: list[tuple[str, bytes]],
+    extra_files: list[str],
+    notes: list[str],
+) -> StudentFile | None:
+    """从源码候选中选一份：优先 .cpp，同类取首份；其余记入 extra_files。"""
+    if not candidates:
+        return None
+    chosen_index = next(
+        (
+            i
+            for i, (name, _) in enumerate(candidates)
+            if posixpath.splitext(name)[1].lower() == ".cpp"
+        ),
+        0,
+    )
+    for i, (name, _) in enumerate(candidates):
+        if i == chosen_index:
+            continue
+        extra_files.append(name)
+        notes.append(f"{name}: 多个源码文件，只取其中一份")
+    name, data = candidates[chosen_index]
+    return StudentFile(original_name=name, data=data)
 
 
 def _charge(budget: _Budget, info: zipfile.ZipInfo) -> None:

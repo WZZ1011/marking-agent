@@ -81,7 +81,8 @@ def test_parse_batch_skips_student_without_docx():
     assert unit.docx is None
     assert unit.skip_reason == "没有可用的 .docx 报告"
     assert any(".doc" in note for note in unit.notes)
-    assert any(".c" in note for note in unit.notes)
+    assert unit.source is not None
+    assert unit.source.data == b"c"
     assert unit.issue_reason is ImportIssueReasonEnum.MISSING_REPORT
     assert unit.issue_category is ImportIssueCategoryEnum.BLOCKING
     assert unit.source_name == "2504310103-范睿涵.zip"
@@ -125,7 +126,7 @@ def test_parse_batch_multiple_cpp_takes_first():
 
     assert unit.source is not None
     assert unit.source.data == b"first"
-    assert any("只取第一个" in note for note in unit.notes)
+    assert any("只取其中一份" in note for note in unit.notes)
     assert any("头文件" in note for note in unit.notes)
     assert unit.extra_files == [
         "2504310102-刘智涛-专题一  线性结构（2）.cpp"

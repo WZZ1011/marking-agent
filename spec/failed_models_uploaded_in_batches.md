@@ -14,7 +14,7 @@
 ## 规定一些reason
 
 1. 阻断（A）：
-- missing_report： 该学生批阅单元下没有找到.docx格式文档或者没有可用的.cpp文件
+- missing_report： 该学生批阅单元下没有找到.docx格式文档或者没有可用的.cpp/.c文件
 - broken_archive: 学生批阅单元内部不可解析
 
 

@@ -223,7 +223,7 @@ def test_upload_batch_records_missing_report(tmp_path, monkeypatch):
             assert issue.reason == "missing_report"
             assert issue.student_id == "2504310103"
             assert ".doc" in issue.message
-            assert ".c" in issue.message
+            assert ".c" not in issue.message
     finally:
         engine.dispose()
 
@@ -298,7 +298,7 @@ def test_upload_batch_records_missing_source(tmp_path, monkeypatch):
             db.expire_all()
             issue = _issues(db)[0]
             assert issue.reason == "missing_source"
-            assert "没有可用的 .cpp" in issue.message
+            assert "没有可用的 .c/.cpp" in issue.message
     finally:
         engine.dispose()
 
@@ -324,7 +324,7 @@ def test_upload_batch_combined_degradation_keeps_one_row(tmp_path, monkeypatch):
             issues = _issues(db)
             assert len(issues) == 1
             assert issues[0].reason == "missing_source"
-            assert "没有可用的 .cpp" in issues[0].message
+            assert "没有可用的 .c/.cpp" in issues[0].message
             assert "多余的报告" in issues[0].message
     finally:
         engine.dispose()

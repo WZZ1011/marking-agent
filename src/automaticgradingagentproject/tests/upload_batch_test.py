@@ -124,6 +124,60 @@ def test_upload_batch_creates_empty_cpp_placeholder(tmp_path, monkeypatch):
         engine.dispose()
 
 
+def test_upload_batch_imports_c_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(save_upload_module, "UPLOAD_DIR", str(tmp_path))
+    batch = _zip_bytes([
+        _student("2504310108", "李四", [
+            ("2504310108-李四-专题一.docx", b"docx"),
+            ("2504310108-李四-专题一.c", b"c-source"),
+        ]),
+    ])
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            teacher = _teacher(db)
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            result = marking_service.upload_batch(db, batch, 1, teacher.id)
+
+            assert result["imported"] == 1
+            assert result["items"][0]["reason_code"] is None
+            code = db.scalars(select(Code)).one()
+            assert code.file_name.endswith(".c")
+            assert Path(code.source_code).read_bytes() == b"c-source"
+    finally:
+        engine.dispose()
+
+
+def test_upload_batch_prefers_cpp_over_c(tmp_path, monkeypatch):
+    monkeypatch.setattr(save_upload_module, "UPLOAD_DIR", str(tmp_path))
+    batch = _zip_bytes([
+        _student("2504310109", "王五", [
+            ("2504310109-王五-专题一.docx", b"docx"),
+            ("a.c", b"c-code"),
+            ("b.cpp", b"cpp-code"),
+        ]),
+    ])
+    engine = _engine()
+    try:
+        with Session(engine) as db:
+            teacher = _teacher(db)
+            db.add(Topic(id=1, name="topic1", total_score=100))
+            db.commit()
+
+            result = marking_service.upload_batch(db, batch, 1, teacher.id)
+
+            assert result["imported"] == 1
+            assert result["items"][0]["reason_code"] == "extra_files"
+            assert "a.c" in result["items"][0]["reason"]
+            code = db.scalars(select(Code)).one()
+            assert code.file_name.endswith(".cpp")
+            assert Path(code.source_code).read_bytes() == b"cpp-code"
+    finally:
+        engine.dispose()
+
+
 def test_upload_batch_skips_student_without_docx(tmp_path, monkeypatch):
     monkeypatch.setattr(save_upload_module, "UPLOAD_DIR", str(tmp_path))
     batch = _zip_bytes([

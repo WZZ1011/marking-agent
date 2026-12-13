@@ -509,7 +509,7 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
         if unit.source is not None:
             src_saved = save_bytes(unit.source.data, unit.source.original_name)
         else:
-            unit.notes.append("没有可用的 .cpp 源码，已生成空源码占位")
+            unit.notes.append("没有可用的 .c/.cpp 源码，已生成空源码占位")
             # 只交报告的学生：逐生生成空源码占位，保证仍可批阅。
             stem = Path(docx.original_name).stem
             src_saved = save_bytes(b"", f"{stem}.cpp")

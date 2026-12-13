@@ -27,8 +27,6 @@ from automaticgradingagentproject.schemas.markingschemas import (
 )
 from automaticgradingagentproject.services import agent_service, marking_service
 from automaticgradingagentproject.services.agent_service import (
-    _is_non_empty_file,
-    _submission_complete,
     get_marking_result,
     marking_batch,
 )
@@ -322,27 +320,8 @@ def test_get_marking_result_serializes():
         engine.dispose()
 
 
-def test_submission_complete_requires_both_non_empty_files(tmp_path):
-    doc = tmp_path / "report.docx"
-    doc.write_bytes(b"doc")
-    code = tmp_path / "main.cpp"
-    code.write_bytes(b"int main() { return 0; }")
-    empty = tmp_path / "empty.cpp"
-    empty.write_bytes(b"")
-
-    assert _is_non_empty_file(str(doc)) is True
-    assert _submission_complete(str(doc), str(code)) is True
-
-    assert _is_non_empty_file(str(empty)) is False
-    assert _submission_complete(str(doc), str(empty)) is False
-    assert _submission_complete(str(tmp_path / "missing.docx"), str(code)) is False
-    assert _submission_complete(str(tmp_path), str(code)) is False
-    assert _submission_complete(None, str(code)) is False
-    assert _submission_complete("", str(code)) is False
-
-
 @pytest.mark.asyncio
-async def test_marking_batch_guaranteed_score_uses_submission_completeness(
+async def test_marking_batch_guaranteed_score_applies_regardless_of_completeness(
     tmp_path, monkeypatch
 ):
     url = f"sqlite:///{(tmp_path / 'guaranteed.db').as_posix()}"
@@ -431,12 +410,12 @@ async def test_marking_batch_guaranteed_score_uses_submission_completeness(
             db.expire_all()
             complete = db.get(LLMComment, 1)
             incomplete = db.get(LLMComment, 2)
-            # AST 权重 25%、满级 4：完整提交按 40 分可扣总额计 10 分 → 90；
-            # 缺源码按 100 分计 25 分 → 75。
+            # AST 权重 25%、满级 4：保底 60，可扣总额 40 → 扣 10 分。
+            # 提交完整性不再参与判定，0 字节源码占位同样从保底分起算。
             assert complete.score == 90
             assert complete.ai_score == 90
-            assert incomplete.score == 75
-            assert incomplete.ai_score == 75
+            assert incomplete.score == 90
+            assert incomplete.ai_score == 90
     finally:
         engine.dispose()
 
@@ -581,8 +560,6 @@ def test_get_basic_filters_pending_and_topic():
 
             topic1_rows = get_basic(db, 1)
             assert [row["id"] for row in topic1_rows] == [1]
-            assert topic1_rows[0]["doc_path"] == "doc1"
-            assert topic1_rows[0]["code_path"] == "code1.cpp"
             assert [row["id"] for row in get_basic(db, 2)] == [3]
             assert get_basic(db, 99) == []
     finally:
@@ -813,6 +790,6 @@ async def test_graph_runs_meaning_analysis(monkeypatch):
     assert meaning_entry["count"] == 1
     assert meaning_entry["de_level"] == 1
     assert meaning_entry["max_level"] == 2
-    # 语义权重 10%，B 档扣一半 → 95 分
-    assert result["output"]["score"] == 95
+    # 语义权重 10%，B 档在 40 分可扣总额中扣 2 分 → 98
+    assert result["output"]["score"] == 98
     assert result["llm_comment"] == "测试评语"

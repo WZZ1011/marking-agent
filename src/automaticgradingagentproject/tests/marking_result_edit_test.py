@@ -162,9 +162,6 @@ async def test_marking_single_success(monkeypatch):
             assert result["score"] == 77
             assert result["llm_comment"] == "单条新评语"
             assert fake.calls == 1
-            # 路径必须在 commit 让 ORM 属性过期之前复制进 basic。
-            assert fake.states[0]["basic"]["doc_path"] == "doc1.docx"
-            assert fake.states[0]["basic"]["code_path"] == "code1.cpp"
             db.expire_all()
             row = db.get(LLMComment, 1)
             assert row.comment == "单条新评语"

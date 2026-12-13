@@ -206,7 +206,7 @@ def test_upload_batch_skips_student_without_docx(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def test_upload_batch_is_idempotent(tmp_path, monkeypatch):
+def test_upload_batch_reupload_overwrites(tmp_path, monkeypatch):
     monkeypatch.setattr(save_upload_module, "UPLOAD_DIR", str(tmp_path))
     engine = _engine()
     try:
@@ -216,15 +216,45 @@ def test_upload_batch_is_idempotent(tmp_path, monkeypatch):
             db.commit()
 
             first = marking_service.upload_batch(db, _normal_batch(), 1, teacher.id)
-            second = marking_service.upload_batch(db, _normal_batch(), 1, teacher.id)
-
             assert first["imported"] == 1
-            assert second["skipped"] == 1
-            assert "已导入" in second["items"][0]["reason"]
+            old_doc_path = db.scalars(select(Document)).one().word_doc
+
+            comment = db.scalars(select(LLMComment)).one()
+            comment.comment = "旧评语"
+            comment.score = 50
+            comment.ai_comment = "旧AI评语"
+            comment.ai_score = 50
+            comment.error_message = "旧错误"
+            db.commit()
+
+            resubmit = _zip_bytes([
+                _student("2504310101", "郑智怀", [
+                    ("2504310101-郑智怀-专题一  线性结构（2）.docx", b"docx-new"),
+                    ("2504310101-郑智怀-专题一  线性结构.cpp", b"cpp-new"),
+                ]),
+            ])
+            second = marking_service.upload_batch(db, resubmit, 1, teacher.id)
+
+            assert second["imported"] == 1
+            assert second["skipped"] == 0
+            assert second["failed"] == 0
             assert db.query(Document).count() == 1
             assert db.query(Code).count() == 1
             assert db.query(LLMComment).count() == 1
             assert db.query(Student).count() == 1
+
+            db.expire_all()
+            doc = db.scalars(select(Document)).one()
+            assert doc.file_name.endswith("（2）.docx")
+            assert Path(doc.word_doc).read_bytes() == b"docx-new"
+            assert not Path(old_doc_path).exists()
+
+            comment = db.scalars(select(LLMComment)).one()
+            assert comment.comment == ""
+            assert comment.score is None
+            assert comment.ai_comment is None
+            assert comment.ai_score is None
+            assert comment.error_message is None
     finally:
         engine.dispose()
 

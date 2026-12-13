@@ -37,7 +37,6 @@ from automaticgradingagentproject.services import marking_service
         (ImportIssueReasonEnum.MISSING_REPORT, ImportIssueCategoryEnum.BLOCKING),
         (ImportIssueReasonEnum.BROKEN_ARCHIVE, ImportIssueCategoryEnum.BLOCKING),
         (ImportIssueReasonEnum.EXTRA_FILES, ImportIssueCategoryEnum.DEGRADED),
-        (ImportIssueReasonEnum.EXIST_FILE, ImportIssueCategoryEnum.DEGRADED),
         (ImportIssueReasonEnum.MISSING_SOURCE, ImportIssueCategoryEnum.DEGRADED),
         (ImportIssueReasonEnum.OWNER_CONFLICT, ImportIssueCategoryEnum.CONFLICT),
         (ImportIssueReasonEnum.NAME_MISMATCH, ImportIssueCategoryEnum.CONFLICT),
@@ -57,7 +56,6 @@ def test_enum_values_are_stable():
     assert ImportIssueReasonEnum.MISSING_REPORT.value == "missing_report"
     assert ImportIssueReasonEnum.BROKEN_ARCHIVE.value == "broken_archive"
     assert ImportIssueReasonEnum.EXTRA_FILES.value == "extra_files"
-    assert ImportIssueReasonEnum.EXIST_FILE.value == "exist_file"
     assert ImportIssueReasonEnum.MISSING_SOURCE.value == "missing_source"
     assert ImportIssueReasonEnum.OWNER_CONFLICT.value == "owner_conflict"
     assert ImportIssueReasonEnum.NAME_MISMATCH.value == "name_mismatch"
@@ -330,7 +328,7 @@ def test_upload_batch_combined_degradation_keeps_one_row(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def test_exist_file_dedupes_and_moves_last_seen(tmp_path, monkeypatch):
+def test_reupload_records_no_issue(tmp_path, monkeypatch):
     monkeypatch.setattr(save_upload_module, "UPLOAD_DIR", str(tmp_path))
     engine = _engine()
     try:
@@ -348,20 +346,12 @@ def test_exist_file_dedupes_and_moves_last_seen(tmp_path, monkeypatch):
             second = marking_service.upload_batch(
                 db, _normal_batch(), 1, teacher.id
             )
-            assert second["skipped"] == 1
-            assert second["items"][0]["reason_code"] == "exist_file"
+            assert second["imported"] == 1
+            assert second["skipped"] == 0
+            assert second["items"][0]["reason_code"] is None
+            assert second["issue_counts"] == {"A": 0, "B": 0, "C": 0, "D": 0}
             db.expire_all()
-            issue = _issues(db)[0]
-            issue_id = issue.id
-            first_seen = issue.first_seen_at
-
-            marking_service.upload_batch(db, _normal_batch(), 1, teacher.id)
-            db.expire_all()
-            issues = _issues(db)
-            assert len(issues) == 1
-            assert issues[0].id == issue_id
-            assert issues[0].first_seen_at == first_seen
-            assert issues[0].last_seen_at > first_seen
+            assert _issues(db) == []
     finally:
         engine.dispose()
 

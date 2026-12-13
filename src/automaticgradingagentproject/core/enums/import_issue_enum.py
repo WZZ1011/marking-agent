@@ -17,7 +17,6 @@ class ImportIssueReasonEnum(str, Enum):
     MISSING_REPORT = "missing_report"
     BROKEN_ARCHIVE = "broken_archive"
     EXTRA_FILES = "extra_files"
-    EXIST_FILE = "exist_file"
     MISSING_SOURCE = "missing_source"
     OWNER_CONFLICT = "owner_conflict"
     NAME_MISMATCH = "name_mismatch"
@@ -33,7 +32,6 @@ _REASON_TO_CATEGORY: dict[ImportIssueReasonEnum, ImportIssueCategoryEnum] = {
     ImportIssueReasonEnum.MISSING_REPORT: ImportIssueCategoryEnum.BLOCKING,
     ImportIssueReasonEnum.BROKEN_ARCHIVE: ImportIssueCategoryEnum.BLOCKING,
     ImportIssueReasonEnum.EXTRA_FILES: ImportIssueCategoryEnum.DEGRADED,
-    ImportIssueReasonEnum.EXIST_FILE: ImportIssueCategoryEnum.DEGRADED,
     ImportIssueReasonEnum.MISSING_SOURCE: ImportIssueCategoryEnum.DEGRADED,
     ImportIssueReasonEnum.OWNER_CONFLICT: ImportIssueCategoryEnum.CONFLICT,
     ImportIssueReasonEnum.NAME_MISMATCH: ImportIssueCategoryEnum.CONFLICT,

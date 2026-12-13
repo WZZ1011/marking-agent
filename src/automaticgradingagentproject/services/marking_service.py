@@ -212,37 +212,23 @@ def _latest_row(db: Session, model, student_id: str, topic_id: int):
     ).scalar_one_or_none()
 
 
-def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
-                             teacher_id: int, student_id: str,
-                             student_name: str, topic_id: int, db: Session):
-    """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
+def _upsert_submission(
+    db: Session,
+    student: Student,
+    document: SavedUpload,
+    source_code: SavedUpload,
+    topic_id: int,
+) -> tuple[int, int, bool, list[str]]:
+    """在调用方事务内 upsert 该生该专题的作业行与评论行。
 
-    Args:
-        document (SavedUpload): word文档的落盘结果（绝对路径 + 原始文件名）
-        source_code (SavedUpload): 源代码的落盘结果（绝对路径 + 原始文件名）
-        teacher_id (int): 当前老师，用于学生档案归属
-        student_id (str): 学号
-        student_name (str): 学生姓名（仅建档时使用）
-        topic_id (int): 对应的专题
-        db (Session): 数据库会话
-
-    Returns:
-        {"doc_id": int, "code_id": int, "overwritten": bool}
+    返回 (doc_id, code_id, overwritten, 旧文件路径)；不提交事务，
+    旧文件由调用方在 commit 成功后删除。
     """
-    if markingdao.TopicDao(db).get(topic_id) is None:
-        raise TopicNotFound(topic_id)
-
-    overwritten = False
+    canonical_id = student.student_id
+    canonical_name = student.name
     old_paths: list[str] = []
 
-    # 一次事务：学生档案、作业行与评论行要么全部落库，要么全部回滚
     try:
-        student = _get_or_create_student(
-            db, teacher_id, student_id, student_name
-        )
-        canonical_id = student.student_id
-        canonical_name = student.name
-
         # 优先复用最新一条关联完整的批阅记录；找不到时再分别找可复用的作业行，
         # 以便修复“评论行还在但作业行被删”的残缺数据。
         comment_row = db.execute(
@@ -344,6 +330,43 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
             comment_row.ai_score = None
             comment_row.error_message = None
 
+    except Exception:
+        db.rollback()
+        raise
+
+    return doc_id, code_id, overwritten, old_paths
+
+
+def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
+                             teacher_id: int, student_id: str,
+                             student_name: str, topic_id: int, db: Session):
+    """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
+
+    Args:
+        document (SavedUpload): word文档的落盘结果（绝对路径 + 原始文件名）
+        source_code (SavedUpload): 源代码的落盘结果（绝对路径 + 原始文件名）
+        teacher_id (int): 当前老师，用于学生档案归属
+        student_id (str): 学号
+        student_name (str): 学生姓名（仅建档时使用）
+        topic_id (int): 对应的专题
+        db (Session): 数据库会话
+
+    Returns:
+        {"doc_id": int, "code_id": int, "overwritten": bool}
+    """
+    if markingdao.TopicDao(db).get(topic_id) is None:
+        raise TopicNotFound(topic_id)
+
+    old_paths: list[str] = []
+
+    # 一次事务：学生档案、作业行与评论行要么全部落库，要么全部回滚
+    try:
+        student = _get_or_create_student(
+            db, teacher_id, student_id, student_name
+        )
+        doc_id, code_id, overwritten, old_paths = _upsert_submission(
+            db, student, document, source_code, topic_id
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -367,7 +390,8 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
     """批量导入一个专题下的学生作业 zip。
 
     每个学生独立事务：某个学生失败只回滚该生并清理已落盘文件，不影响其他人。
-    学生档案归属当前老师；已被其他老师建档的学号该生失败。
+    学生档案归属当前老师；已被其他老师建档的学号该生失败。同一学生同一专题
+    重复导入时覆盖旧作业并清空已有批阅结果，不记为导入问题。
 
     逐项问题按 A/B/C/D 落库到 import_issue。问题写在学生事务结束之后
     并立即提交，避免后一个学生的 rollback 抹掉前面的问题记录；整批级
@@ -475,9 +499,9 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
         )
 
     saved_paths: list[str] = []
+    old_paths: list[str] = []
     try:
-        # 先做归属校验：即使是“已导入”的跳过分支，也不能让其他老师
-        # 绕过“学号已被其他老师建档”的检查。
+        # 先做归属校验：学号已被其他老师建档时该生失败，不允许跨老师覆盖。
         student = _get_or_create_student(
             db,
             teacher_id,
@@ -485,23 +509,6 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
             unit.student_name,
             source=StudentSourceEnum.BATCH,
         )
-
-        already = db.execute(
-            select(marking.Document.id).where(
-                marking.Document.student_id == unit.student_id,
-                marking.Document.topic_id == topic_id,
-            )
-        ).first()
-        if already is not None:
-            # 持久化可能的认领/补档与姓名升级，避免留在未提交的会话里。
-            db.commit()
-            reason = ImportIssueReasonEnum.EXIST_FILE
-            return (
-                _batch_item(
-                    unit, "skipped", "该生该专题已导入", reason_enum=reason
-                ),
-                reason,
-            )
 
         doc_saved = save_bytes(docx.data, docx.original_name)
         saved_paths.append(doc_saved.path)
@@ -515,36 +522,26 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
             src_saved = save_bytes(b"", f"{stem}.cpp")
         saved_paths.append(src_saved.path)
 
-        document = marking.Document(
-            word_doc=doc_saved.path,
-            file_name=doc_saved.file_name,
-            content_hash=_sha256(doc_saved.path),
-            student_id=student.student_id,
-            topic_id=topic_id,
+        # 同一学生同一专题重复导入时覆盖原记录，并清空已有批阅结果。
+        doc_id, code_id, _overwritten, old_paths = _upsert_submission(
+            db, student, doc_saved, src_saved, topic_id
         )
-        code = marking.Code(
-            source_code=src_saved.path,
-            file_name=src_saved.file_name,
-            content_hash=_sha256(src_saved.path),
-            student_id=student.student_id,
-            topic_id=topic_id,
-        )
-        db.add_all([document, code])
-        db.flush()  # 拿到 doc.id / code.id
-        db.add(marking.LLMComment(
-            student_name=student.name,
-            student_id=student.student_id,
-            document_id=document.id,
-            code_id=code.id,
-            topic_id=topic_id,
-            comment="",
-        ))
         db.commit()
     except Exception:
         db.rollback()
         for path in saved_paths:
             Path(path).unlink(missing_ok=True)
         raise
+
+    # 提交成功后才删旧文件，避免回滚后数据指向不存在的路径。
+    new_paths = {doc_saved.path, src_saved.path}
+    for path in old_paths:
+        if not path or path in new_paths:
+            continue
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("旧作业文件删除失败: %s", path)
 
     if unit.source is None:
         reason = ImportIssueReasonEnum.MISSING_SOURCE
@@ -554,7 +551,7 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
         reason = None
     return (
         _batch_item(
-            unit, "imported", None, document.id, code.id, reason_enum=reason
+            unit, "imported", None, doc_id, code_id, reason_enum=reason
         ),
         reason,
     )

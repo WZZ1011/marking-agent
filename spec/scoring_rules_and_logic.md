@@ -42,19 +42,19 @@
 
 ### 3.1 核心字段
 
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| `total_score` | `int` | 专题总分，必须大于保底分 `60` |
-| `submission_complete` | `bool` | 是否同时提交了非空文档和非空源码 |
-| `guaranteed_score` | `int` | 本次实际生效的保底分：完整提交且总分大于 60 时为 60，否则为 0 |
-| `deductible_score` | `float` | 本次可扣分总额：`total_score - guaranteed_score` |
-| `weight_percent` | `int` | 规则权重百分比 |
-| `max_level` | `int` | 该规则最高扣分等级，必须大于 0 |
-| `de_level` | `number` | 当前事实映射出的扣分等级，规范范围为 `0..max_level` |
-| `max_points` | `float` | 该规则最多可扣的分数 |
-| `unit_points` | `float` | 每提高一个扣分等级对应的分数 |
-| `deducted_points` | `float` | 该规则实际扣除的分数 |
-| `final_score` | `int` | 全专题最终得分 |
+| 字段                    | 类型       | 含义                                       |
+|-----------------------|----------|------------------------------------------|
+| `total_score`         | `int`    | 专题总分，必须大于保底分 `60`                        |
+| `submission_complete` | `bool`   | 是否同时提交了非空文档和非空源码                         |
+| `guaranteed_score`    | `int`    | 本次实际生效的保底分：完整提交且总分大于 60 时为 60，否则为 0      |
+| `deductible_score`    | `float`  | 本次可扣分总额：`total_score - guaranteed_score` |
+| `weight_percent`      | `int`    | 规则权重百分比                                  |
+| `max_level`           | `int`    | 该规则最高扣分等级，必须大于 0                         |
+| `de_level`            | `number` | 当前事实映射出的扣分等级，规范范围为 `0..max_level`        |
+| `max_points`          | `float`  | 该规则最多可扣的分数                               |
+| `unit_points`         | `float`  | 每提高一个扣分等级对应的分数                           |
+| `deducted_points`     | `float`  | 该规则实际扣除的分数                               |
+| `final_score`         | `int`    | 全专题最终得分                                  |
 
 ### 3.2 计算公式
 
@@ -88,9 +88,6 @@ final_score = floor(clamp(raw_final_score, 0, total_score) + epsilon)
 - `epsilon` 用于吸收浮点累加误差；
 - 逐项扣分保留未取整值，报告中的总分、总扣分和最终得分必须满足：
 
-```text
-total_score - total_deduction = final_score
-```
 
 ### 3.3 示例
 
@@ -146,37 +143,30 @@ deducted_points = 2 * 2 = 4
 
 新迁移的下层模块统一使用以下状态。尚未迁移的模块可暂时由评分适配层根据旧字段推断，但不能在新契约成熟后继续混用：
 
-| 状态 | 含义 |
-|---|---|
+| 状态          | 含义                |
+|-------------|-------------------|
 | `evaluated` | 模块正常执行，结果可以作为评分事实 |
-| `skipped` | 模块结果不可用；不能扣学生分 |
+| `skipped`   | 模块结果不可用；不能扣学生分    |
 
 评分报告的状态使用：
 
-| 状态 | 含义 |
-|---|---|
-| `ok` | 已检查且未扣分 |
-| `deducted` | 已检查且产生扣分 |
-| `skipped` | 因基础设施或契约异常跳过 |
-| `unavailable` | 没有收到该模块结果 |
+| 状态            | 含义           |
+|---------------|--------------|
+| `ok`          | 已检查且未扣分      |
+| `deducted`    | 已检查且产生扣分     |
+| `skipped`     | 因基础设施或契约异常跳过 |
+| `unavailable` | 没有收到该模块结果    |
 
 ## 5. 规则定义
 
-下列表格中的“当前实现”描述迁移前或当前代码行为，“目标规则”是后续逐条迁移时应实现的规则。
-
-| 规则 | 当前 `max_level` | 目标 `max_level` | 迁移状态 |
-|---|---:|---:|---|
-| `format_error` | 3 | 2 | 待迁移 |
-| `chapter_missing` | 3 | 3 | 已迁移 |
-| `report_code_match` | — | — | 已退出评分（仅展示） |
-| `ast_error` | 4 | 4 | 待迁移 |
-| `running_no_result` | 1 | 1 | 待迁移 |
-| `running_result_error` | 1 | 待决策 | 待决策 |
-| `meaning_analysis` | 2 | 2 | 已迁移字段契约 |
+| 规则                     | 当前 `max_level` | 目标 `max_level` | 迁移状态       |
+|------------------------|---------------:|---------------:|------------|
+| `running_no_result`    |              1 |              1 | 待迁移        |
+| `running_result_error` |              1 |            待决策 | 待决策        |
 
 ### 5.1 `FORMAT_ERROR`
 
-#### 目标事实
+#### 事实
 
 只检查以下两类格式问题：
 
@@ -185,35 +175,22 @@ deducted_points = 2 * 2 = 4
 
 文件命名不参与评分。若文件在导出或上传阶段已被系统规范化，再检查文件名没有实际意义。
 
-#### 目标等级
+#### 等级
 
-`count` 表示“失败的格式检查类型数”，不是错误段落数，也不是错误消息数。
+`count` 表示“失败的格式检查类型数”，不是错误消息数。
 
 | 失败类型数 `count` | `de_level` |
-|---:|---:|
-| 0 | 0 |
-| 1 | 1 |
-| 2 | 2 |
+|--------------:|-----------:|
+|             0 |          0 |
+|             1 |          1 |
+|             2 |          2 |
 
-同一类型错误出现多次仍只算一个失败类型。两类格式问题默认严重程度相同。
+两类格式问题默认严重程度相同。
 
-#### 当前实现差异
-
-- 当前仍校验文件命名；
-- 当前 `format_error.count` 是各子检查 `count` 之和；
-- 行间距消息可能是多条问题段落的汇总，因此当前 `count` 不是稳定的“失败类型数”；
-- 当前 `max_level=3`。
-
-#### 迁移要求
-
-1. 从评分子项中移除文件命名；
-2. 文档解析器输出明确的失败检查类型集合；
-3. 评分适配层按失败类型数量映射 0/1/2；
-4. 行间距和页码的详细消息继续保留用于展示，但不能直接影响等级。
 
 ### 5.2 `CHAPTER_MISSING`
 
-#### 目标事实
+#### 事实
 
 `missing_chapters` 表示缺失的必要章节集合，`count` 等于缺失章节数量。
 
@@ -228,7 +205,7 @@ deducted_points = 2 * 2 = 4
 
 若未来确认附录不属于必要章节，应同时修改章节配置、本文分档和测试，不能只在评分器中改上限。
 
-#### 目标等级
+#### 等级
 
 | 缺失章节数 `count` | `de_level` |
 |---:|---:|
@@ -239,29 +216,14 @@ deducted_points = 2 * 2 = 4
 
 本书分档假设章节之间重要程度相同，但严重程度随缺失章节数非线性增加。
 
-#### 当前实现
-
-- `count` 是复核后的最终缺失章节数，也是评分权威值；
-- 映射为 `0 / 1-2 / 3-4 / 5-6` → `de_level` `0 / 1 / 2 / 3`；
-- `max_level=3`；
-- `missing`、`messages` 只用于展示；与 `count` 不一致时以 `count` 为准；
-- 复核后的 `count`、`missing`、`messages`、`review` 都会保留在评分报告中；
-- 本次迁移复用现有的 `count`，没有修改文档解析或章节复核模块。
-
-#### 迁移要求
-
-1. 保持 `count` 为最终缺失章节数；
-2. 增加 `0 / 1-2 / 3-4 / 5-6` 的分档映射；
-3. 将 `max_level` 调整为 3；
-4. 保留复核后的 `missing_chapters` 和展示消息。
 
 ### 5.3 `AST_ERROR`
 
-#### 目标事实
+#### 事实
 
 每个专题有一组预置 AST 规则，每条规则的结果是“满足”或“不满足”。
 
-`failed_rule_count` 表示未满足的不同 AST 规则数量，不是同一规则内部的命中次数。
+`count` 表示未满足的不同 AST 规则数量，不是同一规则内部的命中次数。
 
 例如：
 
@@ -280,20 +242,11 @@ deducted_points = 2 * 2 = 4
 
 当前假设所有 AST 顶层规则严重程度相同。子规则内部的命中次数只用于展示，不叠加扣分等级。
 
-#### 当前实现差异
 
-当前日志中 `ast_error.count` 汇总的是各 AST 检查函数返回的次数，可能把同一规则内部的多个命中累加，因此不一定等于失败规则数。
-
-#### 迁移要求
-
-1. 每条 AST 规则输出 `passed`、`failed` 和内部命中详情；
-2. 总 `count` 改为失败规则数；
-3. 保留每条规则的内部命中信息用于解释；
-4. 评分等级按失败规则数映射并限制在 0..4。
 
 ### 5.4 `RUNNING_NO_RESULT`
 
-#### 目标事实
+#### 事实
 
 该规则描述“能否得到可用运行结果”。必须区分：
 
@@ -303,7 +256,7 @@ deducted_points = 2 * 2 = 4
 - 测试用例执行异常；
 - 沙箱、Docker、镜像、文件读取等基础设施异常。
 
-基础设施异常必须返回 `status=skipped`，不能按学生问题扣分。
+基础设施异常必须根据底层事实让 `status=skipped`，不能按学生问题扣分。
 
 #### 无测试用例分支
 
@@ -313,7 +266,7 @@ deducted_points = 2 * 2 = 4
 |---|---:|
 | 编译成功 | 0 |
 | 学生代码编译失败 | 1 |
-| 系统/沙箱异常 | 跳过评分 |
+
 
 因此无测试用例时 `max_level=1`，编译失败即扣满该类权重。
 
@@ -402,28 +355,10 @@ deducted_points = 2 * 2 = 4
 
 ### 5.7 `REPORT_CODE_MATCH`
 
-#### 当前实现
-
-该规则已退出评分。`doc_parsing` 仍比较报告代码片段与上传源码（只忽略空白、换行和常见全角标点差异），结果保留为展示事实：
-
-- 未完成比对时 `checked=false`；
-- `checked=true` 时 `count` 是不一致片段数；
-- 评分报告不再包含该规则的 `entries`，也不产生扣分；
-- `report["code_consistency"]` 携带 `checked`、`count`、`messages`；
-- 评语 prompt 在“【仅供参考，不参与评分】”段落展示，不写成扣分项。
-
-#### 决策
-
-方案 A：删除评分规则，代码一致性只作为展示信息。教师权重、专题 seed 和评分只覆盖 6 条评分规则；`RuleTypeEnum.REPORT_CODE_MATCH` 和数据库旧行保留，不新增动态 `max_level` 或 `total_code_fragment`。
+历史遗留字段
 
 ## 6. 当前实现与目标状态
 
-### 已实现
-
-- 通用评分公式已使用 `de_level / max_level`；
-- 新增统一评分策略适配层；
-- 评分报告包含 `de_level` 和 `max_level`；
-- 六条评分规则均有过渡适配；`meaning_analysis` 已改为 `status + grade`，`chapter_missing` 已按分档映射并调整 `max_level=3`；`report_code_match` 已退出评分，只保留展示事实；其余规则分数口径保持不变；
 - 报告暂时保留 `count`、`applied`、`max_hits` 兼容字段：
   - `count` 只作展示和诊断；
   - `applied` 与 `de_level` 同步；
@@ -433,8 +368,6 @@ deducted_points = 2 * 2 = 4
 
 按以下顺序逐条实施：
 
-1. `ast_error`：把 `count` 从内部命中次数改为失败规则数；
-2. `format_error`：移除文件名计分，改为失败类型数并调整 `max_level=2`；
 3. `running_no_result`：显式区分编译结果和基础设施状态；
 4. `running_result_error`：测试用例契约明确后实现；
 5. 全部迁移完成后，清理 `count`、`applied`、`max_hits` 中不再需要的兼容语义。
@@ -482,20 +415,3 @@ deducted_points = 2 * 2 = 4
 - 最终得分不会小于 0 或大于 `total_score`；
 - 完整提交时最终得分不会低于生效保底分（60），不完整提交时保底不生效；
 - 专题总分不大于 60 时创建/更新/批阅都应被拒绝。
-
-## 9. 代码落点
-
-| 职责 | 代码位置 |
-|---|---|
-| 规则枚举与教师展示信息 | `core/enums/rule_type_enum.py`、`core/rule_types.py` |
-| 规则等级策略与 `max_level` | `core/score_policy.py` |
-| 通用公式、报告和最终得分 | `core/score.py` |
-| 文档格式、章节和报告代码事实 | `core/doc_parsing.py` |
-| AST 规则事实 | `core/ast_validation/service.py` |
-| 沙箱运行事实 | `core/sandbox/report.py` |
-| 语义分析 A/B/C | `core/llm_invoke.py` |
-| 评分报告和规则测试 | `tests/score_report_test.py`、`tests/marking_batch_test.py` |
-
-`core/doc_parsing.py` 仍产生报告与代码一致性事实，但只进入 `report["code_consistency"]` 和评语展示，不进入 `score_policy`，也不参与扣分。
-
-修改任一规则时，必须同时检查本文对应章节、事实生产者和评分适配层，避免文档、下层输出和实际扣分出现三套口径。

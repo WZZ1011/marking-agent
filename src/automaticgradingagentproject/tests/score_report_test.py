@@ -620,10 +620,55 @@ def test_build_comment_prompt_lists_internal_term_glossary():
     )
 
     assert "【术语对照（内部标识只用于对账，禁止出现在评语中）】" in prompt
-    assert "- topic1.no_std_sort = 禁止调用系统排序函数" in prompt
-    assert "- topic1.require_self_heap_sort = 必须自行实现堆排序" in prompt
     assert "- file_naming = 文件命名（学号-姓名）" in prompt
     assert "禁止照抄" in prompt
+    # AST 子项在详情里直接给中文事实，不再出现在术语对照中。
+    assert "要求未满足：未检测到自行实现的堆排序" in prompt
+    assert (
+        "禁止项命中：调用了标准库排序函数（如 std::sort、qsort），共 1 处"
+        in prompt
+    )
+    assert "topic1.no_std_sort" not in prompt
+    assert "topic1.require_self_heap_sort" not in prompt
+
+
+def test_build_comment_prompt_requirement_miss_is_not_forbidden_use():
+    ast = {
+        RuleTypeEnum.AST_ERROR.value: {
+            "count": 2,
+            "topic3.require_self_quick_sort": {"count": 1},
+            "topic3.require_self_merge_sort": {"count": 1},
+        }
+    }
+    report = score_report({RuleTypeEnum.AST_ERROR: 15}, 100, {}, ast, {}, {})
+
+    prompt = build_comment_prompt({}, ast, {}, {}, report["final_score"], report)
+
+    assert "要求未满足：未检测到自行实现的快速排序" in prompt
+    assert "要求未满足：未检测到自行实现的归并排序" in prompt
+    assert "禁止项命中：调用了" not in prompt
+    assert "禁止调用系统排序函数" not in prompt
+    assert "topic3." not in prompt
+
+
+def test_build_comment_prompt_groups_ast_items_by_topic():
+    ast = {
+        RuleTypeEnum.AST_ERROR.value: {
+            "count": 2,
+            "topic1.no_std_sort": {"count": 2},
+            "topic3.require_self_quick_sort": {"count": 1},
+        }
+    }
+    report = score_report({RuleTypeEnum.AST_ERROR: 15}, 100, {}, ast, {}, {})
+
+    prompt = build_comment_prompt({}, ast, {}, {}, report["final_score"], report)
+
+    assert "专题一（线性表与排序）：" in prompt
+    assert "专题三（图、Dijkstra 与排序）：" in prompt
+    assert "共 2 处" in prompt
+    assert prompt.index("专题一（线性表与排序）：") < prompt.index(
+        "要求未满足：未检测到自行实现的快速排序"
+    )
 
 
 def test_build_comment_prompt_omits_zero_count_details():

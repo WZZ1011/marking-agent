@@ -33,40 +33,53 @@ def _score_text(value: object) -> str:
 
 
 # 内部标识 → 中文术语表，只用于提示词中的术语对照，不改变报告数据结构。
+# AST 子规则改为在详情里直接输出中文事实，这里只保留仍以原始标识出现的文档格式项。
 _INTERNAL_TERM_LABELS: dict[str, str] = {
-    # AST 子规则（key 用枚举值，避免手写字符串出错）
-    AstRuleEnum.TOPIC1_NO_STD_SORT.value:
-        "禁止调用系统排序函数（如 std::sort、qsort），必须自行实现排序",
-    AstRuleEnum.TOPIC1_REQUIRE_SELF_LINEAR_LIST.value:
-        "必须自行实现线性表（顺序表或链表）",
-    AstRuleEnum.TOPIC1_REQUIRE_SELF_QUICK_SORT.value:
-        "必须自行实现快速排序",
-    AstRuleEnum.TOPIC1_REQUIRE_SELF_HEAP_SORT.value:
-        "必须自行实现堆排序",
-    AstRuleEnum.TOPIC2_REQUIRE_TERM_STRUCT.value:
-        "必须定义词条结构体",
-    AstRuleEnum.TOPIC2_REQUIRE_BST_NODE_STRUCT.value:
-        "必须定义二叉排序树（BST）节点结构",
-    AstRuleEnum.TOPIC2_REQUIRE_AVL_NODE_STRUCT.value:
-        "必须定义平衡二叉树（AVL）节点结构",
-    AstRuleEnum.TOPIC2_REQUIRE_AVL_BALANCE_MAINTENANCE.value:
-        "AVL 树必须维护平衡因子/高度",
-    AstRuleEnum.TOPIC2_NO_STD_MAP_AS_CORE.value:
-        "禁止用 std::map / std::set 替代 BST/AVL 的核心实现",
-    AstRuleEnum.TOPIC3_REQUIRE_ADJACENCY_LIST.value:
-        "必须使用邻接表存储图",
-    AstRuleEnum.TOPIC3_REQUIRE_SELF_DIJKSTRA.value:
-        "必须自行实现 Dijkstra 算法",
-    AstRuleEnum.TOPIC3_REQUIRE_SELF_QUICK_SORT.value:
-        "必须自行实现快速排序",
-    AstRuleEnum.TOPIC3_REQUIRE_SELF_MERGE_SORT.value:
-        "必须自行实现归并排序",
-    AstRuleEnum.TOPIC3_NO_STD_SORT.value:
-        "禁止用系统排序函数替代自行实现",
-    # 文档格式子项（补上未翻译的 file_naming，另两项用于兼容旧值）
     DocFormatCheck.FILE_NAMING.value: "文件命名（学号-姓名）",
     DocFormatCheck.LINE_SPACING.value: "行间距（1.25 倍）",
     DocFormatCheck.PAGE_NUMBER_FORMAT.value: "页码格式（小五号、Times New Roman、靠右）",
+}
+
+# AST 子规则命中事实：(类型, 面向学生的中文事实表述)
+# require：命中＝该要求未被检出满足；forbid：命中＝代码中确实出现该写法。
+_AST_REQUIRE = "require"
+_AST_FORBID = "forbid"
+
+_AST_ITEM_FACTS: dict[str, tuple[str, str]] = {
+    AstRuleEnum.TOPIC1_NO_STD_SORT.value:
+        (_AST_FORBID, "调用了标准库排序函数（如 std::sort、qsort）"),
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_LINEAR_LIST.value:
+        (_AST_REQUIRE, "自行实现的线性表（顺序表或链表）"),
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_QUICK_SORT.value:
+        (_AST_REQUIRE, "自行实现的快速排序"),
+    AstRuleEnum.TOPIC1_REQUIRE_SELF_HEAP_SORT.value:
+        (_AST_REQUIRE, "自行实现的堆排序"),
+    AstRuleEnum.TOPIC2_REQUIRE_TERM_STRUCT.value:
+        (_AST_REQUIRE, "词条结构体"),
+    AstRuleEnum.TOPIC2_REQUIRE_BST_NODE_STRUCT.value:
+        (_AST_REQUIRE, "二叉排序树（BST）节点结构"),
+    AstRuleEnum.TOPIC2_REQUIRE_AVL_NODE_STRUCT.value:
+        (_AST_REQUIRE, "平衡二叉树（AVL）节点结构"),
+    AstRuleEnum.TOPIC2_REQUIRE_AVL_BALANCE_MAINTENANCE.value:
+        (_AST_REQUIRE, "维护平衡因子/高度的旋转逻辑"),
+    AstRuleEnum.TOPIC2_NO_STD_MAP_AS_CORE.value:
+        (_AST_FORBID, "用 std::map / std::set 替代 BST/AVL 的核心实现"),
+    AstRuleEnum.TOPIC3_REQUIRE_ADJACENCY_LIST.value:
+        (_AST_REQUIRE, "邻接表存储图"),
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_DIJKSTRA.value:
+        (_AST_REQUIRE, "自行实现的 Dijkstra 算法"),
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_QUICK_SORT.value:
+        (_AST_REQUIRE, "自行实现的快速排序"),
+    AstRuleEnum.TOPIC3_REQUIRE_SELF_MERGE_SORT.value:
+        (_AST_REQUIRE, "自行实现的归并排序"),
+    AstRuleEnum.TOPIC3_NO_STD_SORT.value:
+        (_AST_FORBID, "调用了标准库排序函数替代自行实现"),
+}
+
+_AST_TOPIC_TITLES: dict[str, str] = {
+    "topic1": "专题一（线性表与排序）",
+    "topic2": "专题二（词条、二叉排序树与平衡二叉树）",
+    "topic3": "专题三（图、Dijkstra 与排序）",
 }
 
 
@@ -111,14 +124,71 @@ def _render_items(items: object) -> str:
     return "；".join(parts)
 
 
+def _render_ast_details(items: object) -> list[str]:
+    """把 AST 子项渲染成「专题 + 要求未满足 / 禁止项命中」的中文事实行。"""
+    if not isinstance(items, list):
+        return []
+    # topic -> {"require": [...], "forbid": [...], "other": [...]}，保留首次出现顺序。
+    grouped: dict[str, dict[str, list[str]]] = {}
+    for item in items:
+        if not isinstance(item, dict) or _is_zero_count(item):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        topic = name.split(".", 1)[0]
+        kind, fact = _AST_ITEM_FACTS.get(name, ("", ""))
+        count = item.get("count")
+        if kind == _AST_REQUIRE:
+            line = f"要求未满足：未检测到{fact}"
+            if (
+                isinstance(count, (int, float))
+                and not isinstance(count, bool)
+                and count > 1
+            ):
+                line += f"（共 {count} 项）"
+            bucket = "require"
+        elif kind == _AST_FORBID:
+            line = f"禁止项命中：{fact}"
+            if count is not None:
+                line += f"，共 {count} 处"
+            bucket = "forbid"
+        else:
+            # 未登记的新规则：保留原始标识，由写作要求第 8 条约束翻译。
+            line = f"未归类检查项：{name} ×{count}"
+            bucket = "other"
+        buckets = grouped.setdefault(
+            topic, {"require": [], "forbid": [], "other": []}
+        )
+        buckets[bucket].append(line)
+
+    lines: list[str] = []
+    for topic, buckets in grouped.items():
+        lines.append(f"{_AST_TOPIC_TITLES.get(topic, '其他检查项')}：")
+        for bucket in ("require", "forbid", "other"):
+            lines.extend(f"  {line}" for line in buckets[bucket])
+    return lines
+
+
 def _render_messages(messages: object) -> str:
     if isinstance(messages, list) and messages:
         return "；".join(str(message) for message in messages)
     return ""
 
 
-def _render_entry_details(entry: dict) -> str:
+def _render_entry_details(entry: dict) -> list[str]:
+    """把详情渲染成可直接写入提示词的行（已带缩进）。"""
     rule = entry.get("rule")
+
+    if rule == "ast_error":
+        ast_lines = _render_ast_details(entry.get("items"))
+        if not ast_lines:
+            return []
+        return [
+            f"   详情：{ast_lines[0]}",
+            *[f"      {line}" for line in ast_lines[1:]],
+        ]
+
     parts = []
 
     if rule == "chapter_missing":
@@ -130,7 +200,7 @@ def _render_entry_details(entry: dict) -> str:
         ]
         if names:
             parts.append(f"缺失章节：{'、'.join(names)}")
-        return "；".join(parts)
+        return [f"   详情：{'；'.join(parts)}"] if parts else []
 
     # 语义档位已在说明中，不再重复“B 档 ×1”。
     if rule != "meaning_analysis":
@@ -149,7 +219,7 @@ def _render_entry_details(entry: dict) -> str:
             parts.append(f"编译错误：{details['compilation_error_message']}")
         if details.get("error_message") and not entry.get("skip_reason"):
             parts.append(f"错误：{details['error_message']}")
-    return "；".join(parts)
+    return [f"   详情：{'；'.join(parts)}"] if parts else []
 
 
 def _entry_label(entry: dict) -> str:
@@ -214,7 +284,7 @@ def _report_prompt(report: dict) -> str:
                 lines.append("   说明：发现该模块问题，但该模块权重为 0，未扣分。")
             details = _render_entry_details(entry)
             if details:
-                lines.append(f"   详情：{details}")
+                lines.extend(details)
     else:
         lines.append("【扣分明细】")
         lines.append("本次未发现扣分项。")
@@ -259,7 +329,9 @@ def _report_prompt(report: dict) -> str:
     lines.extend([
         "【写作要求】",
         "1. 先写最终得分与总分，再按扣分明细逐条写：问题、扣了多少分、改进建议。",
-        "2. 扣分数字必须与明细完全一致，不得自行计算、四舍五入或新增扣分项。",
+        "2. 扣分数字必须与明细完全一致，不得自行计算、四舍五入或新增扣分项；"
+        "『说明：共 N 项』指未满足的检查项数量，『共 N 处』指命中位置数，"
+        "两者含义不同，不得相加或换算。",
         "3. 未扣分的模块不要写成扣分；未参与评分的模块要说明原因，不要归因于学生。",
         "4. 如果扣分合计为 0 且没有扣分红细，明确说“本次未发现扣分项”；"
         "如果明细里有权重为 0 的命中项，说明发现了问题但未扣分，不要编造其他问题。",
@@ -268,11 +340,16 @@ def _report_prompt(report: dict) -> str:
         "7. 保底分是系统规则，不是额外奖励；不得把保底分写成加分项，"
         "也不得自行加回分数或改写最终得分。",
         "8. 评语面向学生，必须把系统内部标识（英文单词、下划线、点号等，"
-        "如 topic1.no_std_sort、file_naming、format_error）翻译成中文教学表述；"
-        "【术语对照】中的标识一律不得原样出现在评语里，表中未列出的标识也要用中文解释，"
-        "禁止照抄。",
+        "如 file_naming、format_error）翻译成中文教学表述；"
+        "【术语对照】中的标识一律不得原样出现在评语里，表中未列出的标识也要用中文解释；"
+        "明细中已用中文表述的检查项，不要还原成英文标识；禁止照抄。",
         "9. 评语中不得出现“按 X 级计扣”“等级上限”“计分方式”等系统内部计分术语；"
         "只说明具体问题、实际扣了多少分和改进建议。",
+        "10. 只有标为“禁止项命中”的内容才能写成“使用了”某个禁用写法；"
+        "“要求未满足”只表示未检测到相应实现，必须写成“未检测到/未实现某项要求”，"
+        "不得改写成“使用了系统排序函数”等禁用写法。",
+        "11. 明细中没有列出的检查项一律视为未发现问题，不得推测或补充；"
+        "不得把一个专题的命中项写到另一个专题下。",
     ])
     return "\n".join(lines)
 

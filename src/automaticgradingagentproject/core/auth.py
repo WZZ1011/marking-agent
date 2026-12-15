@@ -12,7 +12,7 @@ from .database import get_db
 
 SECRET_KEY = "dmperetadgagadfdag" #先写死硬编码
 ALGORITHM = "HS256" 
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
+ACCESS_TOKEN_EXPIRE_MINUTES = 300
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/teacher/login")
 

@@ -33,6 +33,11 @@ from automaticgradingagentproject.core.score.rule_types import (
     validate_rule_weights,
 )
 from automaticgradingagentproject.core.score.score import GUARANTEED_SCORE
+from automaticgradingagentproject.core.xlsx import (
+    MarkingResultRow,
+    build_results_workbook,
+    marking_status,
+)
 from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
 from automaticgradingagentproject.models import marking
 from automaticgradingagentproject.models.import_issue import ImportIssue
@@ -1070,4 +1075,46 @@ def delete_topic(db:Session,topic_id:int)->dict:
          db.rollback()
          raise
     return {"ok":"true"}
+
+
+def export_marking_results(db: Session, topic_id: int) -> bytes:
+    """把一个专题下所有学生的批阅结果导出为 xlsx 字节流。
+
+    Args:
+        db (Session): 数据库会话
+        topic_id (int): 要导出的专题id
+
+    Raises:
+        TopicNotFound: 专题不存在
+
+    Returns:
+        bytes: xlsx 文件内容；该专题没有结果时是仅含表头的文件
+    """
+    topic = markingdao.TopicDao(db).get(topic_id)
+    if topic is None:
+        raise TopicNotFound(topic_id)
+
+    # 与 get_marking_result 一致：只导出关联作业仍存在的行，排除孤儿记录。
+    rows = db.scalars(
+        select(marking.LLMComment)
+        .where(
+            marking.LLMComment.topic_id == topic_id,
+            marking.LLMComment.document_id.in_(select(marking.Document.id)),
+            marking.LLMComment.code_id.in_(select(marking.Code.id)),
+        )
+        .order_by(marking.LLMComment.student_id, marking.LLMComment.id)
+    ).all()
+
+    return build_results_workbook(
+        MarkingResultRow(
+            student_name=row.student_name,
+            student_id=row.student_id,
+            topic_name=topic.name,
+            score=row.score,
+            comment=row.comment or "",
+            status=marking_status(row.comment, row.error_message),
+        )
+        for row in rows
+    )
+
 

@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
@@ -10,7 +11,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from automaticgradingagentproject.core import auth
@@ -32,6 +33,10 @@ from automaticgradingagentproject.schemas import markingschemas
 from automaticgradingagentproject.services import marking_service
 
 marking_router = APIRouter(prefix="/marking")
+
+_XLSX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
 
 
 def _cleanup_uploads(*saved) -> None:
@@ -242,6 +247,26 @@ def get_code(code_id: int,
         path=file_path,
         filename=code.file_name or file_path.name,
         media_type="application/octet-stream",
+    )
+
+
+@marking_router.get("/export_results")
+def export_results(
+        db: Annotated[Session, Depends(get_db)],
+        current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
+        topic_id: int = Query(..., ge=1, description="要导出的专题ID")):
+    """把一个专题下所有学生的批阅结果导出为 xlsx 文件下载。"""
+    try:
+        content = marking_service.export_marking_results(db, topic_id)
+    except TopicNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=_XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="marking_results_topic{topic_id}.xlsx"'
+        },
     )
 
 

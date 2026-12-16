@@ -1074,7 +1074,6 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
             "word_parsing_return": {
                 RuleTypeEnum.FORMAT_ERROR: {
                     "count": int,                        # = 有错误的子项个数（种类）
-                    DocFormatCheck.FILE_NAMING: {"count": 0, "messages": []},
                     DocFormatCheck.LINE_SPACING: {"count": int, "messages": list[str]},
                     DocFormatCheck.PAGE_NUMBER_FORMAT: {"count": int, "messages": list[str]},
                 },
@@ -1107,7 +1106,8 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
       各规则项 count 为 0、``document_no_result.count=1``。
     - 不做代码校验：``code_id`` 仅保留形参兼容调用方，不读取 Code 记录，也不比对源码；
       ``report_code_match`` 规则项不再产出。
-    - 不做文件名校验：``DocFormatCheck.FILE_NAMING`` 键恒为 ``count=0, messages=[]``。
+    - 不做文件名校验：输出不含 ``DocFormatCheck.FILE_NAMING`` 字段
+      （枚举成员保留给评分/提示词配置沿用）。
     - 各检查阶段独立降级：某阶段异常只往 ``document_no_result`` 记一条带阶段名的消息，
       其余阶段的结果照常返回。页码校验真跑（页脚 PAGE 域 + Times New Roman + 小五 9 磅 + 靠右），
       同一有效页脚最多三条消息，全文没有页脚记一条。
@@ -1115,7 +1115,11 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
     result: dict = {
         RuleTypeEnum.FORMAT_ERROR: {
             "count": 0,
-            **{check: {"count": 0, "messages": []} for check in DocFormatCheck},
+            **{
+                check: {"count": 0, "messages": []}
+                for check in DocFormatCheck
+                if check is not DocFormatCheck.FILE_NAMING
+            },
         },
         RuleTypeEnum.CHAPTER_MISSING: {"count": 0, "messages": []},
         "contents": {},
@@ -1188,7 +1192,10 @@ def doc_parsing(doc_id: int, code_id: int) -> dict:
         _record_failure(no_result, "页码校验", exc)
 
     format_error["count"] = sum(
-        1 for check in DocFormatCheck if format_error[check]["count"] > 0
+        1
+        for check in DocFormatCheck
+        if check is not DocFormatCheck.FILE_NAMING
+        and format_error[check]["count"] > 0
     )
     return _answer(result, full_text)
 

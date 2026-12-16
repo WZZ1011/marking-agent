@@ -182,6 +182,67 @@ class TestValidation:
         assert both[R.TOPIC1_NO_STD_SORT.value]["count"] == 3
         assert both[R.TOPIC1_REQUIRE_SELF_QUICK_SORT.value]["count"] == 1
 
+    def test_custom_swap_helper_is_recognized(self):
+        # 真实作业的写法：分区里的元素交换交给自定义名字的 Swap，不能因为大小写或名字漏判。
+        code = '''
+        void Swap(student *a, student *b) { student t = *a; *a = *b; *b = t; }
+        int huafen(student arr[], int low, int high) {
+            int i = low - 1, j;
+            student p = arr[high];
+            for (j = low; j < high; j++) {
+                if (arr[j].score >= p.score) { i++; Swap(&arr[i], &arr[j]); }
+            }
+            Swap(&arr[i + 1], &arr[high]);
+            return i + 1;
+        }
+        void QS(student arr[], int low, int high) {
+            if (low >= high) return;
+            int pdex = huafen(arr, low, high);
+            QS(arr, low, pdex - 1);
+            QS(arr, pdex + 1, high);
+        }'''
+        assert count(code, R.TOPIC1_REQUIRE_SELF_QUICK_SORT) == 0
+
+    def test_exchanger_with_unrelated_name_is_recognized(self):
+        # 交换函数名与 swap 无关时，按“通过两个形参写回数据”的结构识别。
+        code = '''
+        void exchange(int *x, int *y) { int t = *x; *x = *y; *y = t; }
+        int part(int a[], int low, int high) {
+            int i = low - 1;
+            for (int j = low; j < high; j++) {
+                if (a[j] <= a[high]) { i++; exchange(&a[i], &a[j]); }
+            }
+            exchange(&a[i + 1], &a[high]);
+            return i + 1;
+        }
+        void quick(int a[], int low, int high) {
+            if (low < high) { int p = part(a, low, high); quick(a, low, p - 1); quick(a, p + 1, high); }
+        }'''
+        assert count(code, R.TOPIC1_REQUIRE_SELF_QUICK_SORT) == 0
+
+    def test_custom_swap_in_heap_sort_is_recognized(self):
+        code = '''
+        void Swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }
+        void sift(int a[], int n, int i) {
+            int child = 2 * i;
+            while (child <= n) {
+                if (child + 1 <= n && a[child + 1] > a[child]) ++child;
+                if (a[child] <= a[i]) return;
+                Swap(&a[i], &a[child]);
+                i = child; child = 2 * i;
+            }
+        }
+        void heapSort(int a[], int n) {
+            for (int i = n / 2; i >= 1; --i) sift(a, n, i);
+            for (int i = n; i > 1; --i) { Swap(&a[1], &a[i]); sift(a, i - 1, 1); }
+        }'''
+        assert count(code, R.TOPIC1_REQUIRE_SELF_HEAP_SORT) == 0
+
+    def test_capitalized_child_pointers_are_not_a_linked_list(self):
+        # 字段名大写时同样要识别成树节点，不能当成链表而误判为“已实现线性表”。
+        assert count("struct Node{int v; Node *Left; Node *Right;};",
+                     R.TOPIC1_REQUIRE_SELF_LINEAR_LIST) == 1
+
     def test_bad_paths(self):
         with pytest.raises(ValueError):
             validate_file("relative.cpp", TOPIC1)

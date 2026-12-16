@@ -21,3 +21,5 @@
 | 三     | `require_self_merge_sort`         | 比较两个区间的元素并写入同一输出序列，结合递归分段或迭代倍增区间宽度                                            |
 
 各专题实现位于 [linear_list.py](rules/linear_list.py)、[tree.py](rules/tree.py) 和 [graph.py](rules/graph.py)。测试与三个专题的 C++ 样例都在 [tests/AST](../../tests/AST)。
+
+识别约定：标识符一律按小写比较，不依赖学生的大小写写法；元素交换除直接对下标赋值外，还认可调用标准交换函数，以及按结构识别出的自定义交换函数（通过两个形参写回数据的函数），因此 `Swap`、`exchange` 这类命名不会漏判。

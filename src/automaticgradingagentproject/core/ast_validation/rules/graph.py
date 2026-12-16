@@ -1,7 +1,7 @@
 """专题三：图的表示、最短路及两种手写排序的结构特征。"""
 import re
 
-from ..parser import LOOPS, calls, compact, function_name, members, nodes, text
+from ..parser import LOOPS, calls, canonical, compact, function_name, members, nodes, text
 
 
 def require_adjacency_list(root):
@@ -11,9 +11,11 @@ def require_adjacency_list(root):
     appended = set()
     for call in nodes(root, "call_expression"):
         callee = call.child_by_field_name("function")
+        if callee is None:
+            continue
         if text(callee.child_by_field_name("field")) in {"push_back", "emplace_back", "push_front"}:
             receiver = callee.child_by_field_name("argument")
-            if receiver.type == "subscript_expression":
+            if receiver is not None and receiver.type == "subscript_expression":
                 appended.add(compact(receiver.child_by_field_name("argument")).split(".")[-1])
     traversed = {_indexed(loop.child_by_field_name("right")) for loop in nodes(root, "for_range_loop")}
     for decl in nodes(root, "declaration", "field_declaration", "parameter_declaration"):
@@ -26,11 +28,11 @@ def require_adjacency_list(root):
                 continue
             name = text(names[0])
             collection = len(re.findall(lists, typ)) >= 2 or var.type == "array_declarator"
-            if collection and (name in appended or name in traversed or name.lower() in adjacent):
+            if collection and (name in appended or name in traversed or canonical(name) in adjacent):
                 # 逐行初始化为定长向量是常见的邻接矩阵。
                 if not re.search(lists, compact(var)):
                     return 0
-            if decl.type == "field_declaration" and not collection and name.lower() in adjacent:
+            if decl.type == "field_declaration" and not collection and canonical(name) in adjacent:
                 return 0
     # 链式邻接表：边结点有终点和后继，顶点/顶点数组持有同类型首边指针。
     records = list(members(root))
@@ -65,7 +67,7 @@ def _initialized(fn, dist, before):
     if any(value != "0" for value in writes):
         return True
     for call in nodes(fn, "call_expression"):
-        if call.start_byte < before and compact(call.child_by_field_name("function")).split("::")[-1] in {"fill", "fill_n", "memset"}:
+        if call.start_byte < before and canonical(compact(call.child_by_field_name("function"))).split("::")[-1] in {"fill", "fill_n", "memset"}:
             if dist in [text(i) for i in nodes(call, "identifier")]:
                 return True
     # Tree-sitter 也可能把局部 vector<int> d(n, INF) 解析成函数声明。
@@ -101,7 +103,7 @@ def _selects_min(fn, loop, dist, before):
     # 稀疏图：同一最小优先队列取队首并出队，随后按距离或访问标记跳过旧记录。
     invoked = set(calls(loop))
     for decl in nodes(fn, "declaration"):
-        typ = compact(decl.child_by_field_name("type"))
+        typ = canonical(compact(decl.child_by_field_name("type")))
         if "priority_queue<" in typ and "greater<" in typ:
             name = compact(decl.child_by_field_name("declarator"))
             skips_old = any(nodes(g, "continue_statement") and any(
@@ -116,9 +118,10 @@ def _queue_costs(loop):
     costs = set()
     for init in nodes(loop, "init_declarator"):
         binding = init.child_by_field_name("declarator")
-        if binding.type == "structured_binding_declarator" and binding.named_children:
-            if compact(init.child_by_field_name("value")).endswith(".top()"):
-                costs.add(text(binding.named_children[0]))
+        if binding is None or binding.type != "structured_binding_declarator" or not binding.named_children:
+            continue
+        if compact(init.child_by_field_name("value")).endswith(".top()"):
+            costs.add(text(binding.named_children[0]))
     return costs
 
 
@@ -127,6 +130,8 @@ def _relaxations(loop):
     for guard in nodes(loop, "if_statement"):
         cond = guard.child_by_field_name("condition")
         for target, value in _updates(guard.child_by_field_name("consequence")):
+            if target is None or value is None:
+                continue
             dist = _indexed(target)
             if not dist:
                 continue
@@ -166,10 +171,11 @@ def _destinations(arm, source):
             destinations.add(_indexed(target))
     for call in nodes(arm, "call_expression"):
         callee = call.child_by_field_name("function")
-        if text(callee.child_by_field_name("field")) == "push_back":
-            reads = nodes(call.child_by_field_name("arguments"), "subscript_expression")
-            if any(compact(n).replace("++", "") == compact(source) for n in reads):
-                destinations.add(compact(callee.child_by_field_name("argument")))
+        if callee is None or text(callee.child_by_field_name("field")) != "push_back":
+            continue
+        reads = nodes(call.child_by_field_name("arguments"), "subscript_expression")
+        if any(compact(n).replace("++", "") == compact(source) for n in reads):
+            destinations.add(compact(callee.child_by_field_name("argument")))
     return destinations
 
 
@@ -195,16 +201,17 @@ def _merges_runs(block):
 
 def require_merge_sort(root):
     functions = nodes(root, "function_definition")
-    mergers = {function_name(f) for f in functions if _merges_runs(f)}
+    mergers = {canonical(function_name(f)) for f in functions if _merges_runs(f)}
     for fn in functions:
-        invoked = calls(fn)
-        if not (mergers.intersection(invoked) or function_name(fn) in mergers):
+        name = canonical(function_name(fn))
+        invoked = [canonical(item) for item in calls(fn)]
+        if not (mergers.intersection(invoked) or name in mergers):
             continue
-        if invoked.count(function_name(fn)) >= 2:
+        if invoked.count(name) >= 2:
             return 0
         for loop in nodes(fn, *LOOPS):
             step = compact(loop.child_by_field_name("update"))
             if re.fullmatch(r"(\w+)(?:\*=2|<<=1|=\1\*2|=2\*\1)", step):
-                if mergers.intersection(calls(loop)) or _merges_runs(loop):
+                if mergers.intersection(canonical(item) for item in calls(loop)) or _merges_runs(loop):
                     return 0
     return 1

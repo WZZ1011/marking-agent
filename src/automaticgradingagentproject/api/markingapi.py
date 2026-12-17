@@ -50,7 +50,8 @@ def upload(db: Annotated[Session, Depends(get_db)],
            current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
            document: Annotated[UploadFile, File()],
            source_code: Annotated[UploadFile, File()],
-           topic_id: int = Form(...)):
+           topic_id: int = Form(...),
+           student_class: str | None = Form(None, alias="class")):
     """老师上传单个学生的报告与源码；姓名/学号从文件名解析，新学生自动建档。"""
     document_saved = save_upload_file(document)
     source_saved = None
@@ -67,6 +68,7 @@ def upload(db: Annotated[Session, Depends(get_db)],
             identity.name,
             topic_id,
             db,
+            class_name=student_class,
         )
     except PermissionError as exc:
         _cleanup_uploads(document_saved, source_saved)
@@ -85,13 +87,16 @@ def upload(db: Annotated[Session, Depends(get_db)],
 def upload_batch(db: Annotated[Session, Depends(get_db)],
                  current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
                  file: Annotated[UploadFile, File()],
-                 topic_id: int = Form(...)):
+                 topic_id: int = Form(...),
+                 student_class: str | None = Form(None, alias="class")):
     """老师一次导入一个专题下所有学生的作业 zip。"""
     data = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="zip 文件过大")
     try:
-        return marking_service.upload_batch(db, data, topic_id, current_teacher.id)
+        return marking_service.upload_batch(
+            db, data, topic_id, current_teacher.id, class_name=student_class
+        )
     except TopicNotFound as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:

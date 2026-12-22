@@ -466,6 +466,11 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
             continue
         except Exception as exc:
             db.rollback()
+            logger.exception(
+                "批量导入单生失败 student_id=%s source_name=%s",
+                unit.student_id,
+                unit.source_name,
+            )
             reason = ImportIssueReasonEnum.SYSTEM_ERROR
             item = _batch_item(
                 unit,

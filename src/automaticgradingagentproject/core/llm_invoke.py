@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 
 from langchain.chat_models import init_chat_model
@@ -15,6 +16,8 @@ from automaticgradingagentproject.core.enums.rule_type_enum import RuleTypeEnum
 from automaticgradingagentproject.core.enums.sandbox_status_enum import (
     SandboxExecutionStatus,
 )
+
+logger = logging.getLogger(__name__)
 
 llm=init_chat_model("deepseek:deepseek-chat", temperature=0)
 
@@ -481,11 +484,17 @@ async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
 
     try:
         answer = await llm.ainvoke([HumanMessage(content=prompt)])
-        grade = parse_meaning_grade(getattr(answer, "content", None))
+        raw = getattr(answer, "content", None)
+        grade = parse_meaning_grade(raw)
     except Exception as exc:  # 语义分析失败不应让整条批阅失败
+        logger.exception("语义分析调用失败：%s", exc)
         return _meaning_report(f"语义分析调用失败：{exc}")
 
     if grade is None:
+        logger.warning(
+            "语义分析结果无法识别，未返回 A/B/C，原始输出：%s",
+            repr(raw)[:200],
+        )
         return _meaning_report("语义分析结果无法识别，未返回 A/B/C")
 
     return {
@@ -649,11 +658,14 @@ async def llm_chapter_reconsider(full_text: str, material_doc: dict) -> dict:
 
     try:
         answer = await llm.ainvoke([HumanMessage(content=prompt)])
-        reviews = parse_chapter_reviews(getattr(answer, "content", None))
+        raw = getattr(answer, "content", None)
+        reviews = parse_chapter_reviews(raw)
     except Exception as exc:  # 复核失败不应让整条批阅失败
+        logger.exception("章节复核调用失败：%s", exc)
         return {"reviews": [], "error_message": f"章节复核调用失败：{exc}"}
 
     if reviews is None:
+        logger.warning("章节复核结果无法解析，原始输出：%s", repr(raw)[:200])
         return {"reviews": [], "error_message": "章节复核结果无法解析"}
     return {"reviews": reviews, "error_message": None}
 

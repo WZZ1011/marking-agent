@@ -1,7 +1,6 @@
 import json
 import re
 
-from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage
 
@@ -17,7 +16,6 @@ from automaticgradingagentproject.core.enums.sandbox_status_enum import (
     SandboxExecutionStatus,
 )
 
-load_dotenv()
 llm=init_chat_model("deepseek:deepseek-chat", temperature=0)
 
 

@@ -121,9 +121,13 @@ def test_score_report_matches_score_and_records_entries():
     assert report["final_score"] == score_(WEIGHTS, 100, word, ast, sandbox, meaning)
     assert report["final_score"] == 69
     assert report["final_score_text"] == "69"
-    assert report["total_deduction"] == 31
-    assert report["total_deduction_text"] == "31"
-    assert report["total_score"] - report["total_deduction"] == report["final_score"]
+    assert report["total_deduction"] == pytest.approx(10 + 10 / 3 + 7.5 + 10)
+    assert report["total_deduction_text"] == "30.83"
+    assert report["raw_final_score"] == pytest.approx(100 - report["total_deduction"])
+    assert report["raw_final_score_text"] == "69.17"
+    assert sum(
+        entry["deducted_points"] for entry in report["entries"]
+    ) == pytest.approx(report["total_deduction"])
 
     assert [entry["rule"] for entry in report["entries"]] == [
         rule.value for rule in SCORING_RULE_TYPES
@@ -176,6 +180,21 @@ def test_score_report_matches_score_and_records_entries():
     assert entries["meaning_analysis"]["count"] == 1
     assert entries["meaning_analysis"]["de_level"] == 1
     assert entries["meaning_analysis"]["max_level"] == 2
+
+
+def test_score_report_total_deduction_is_not_reverse_inferred():
+    word, ast, sandbox, meaning = sample_materials()
+    report = score_report(WEIGHTS, 100, word, ast, sandbox, meaning)
+
+    reverse_value = report["total_score"] - report["final_score"]
+    assert report["total_deduction"] != reverse_value
+    assert report["total_deduction"] == pytest.approx(
+        sum(entry["deducted_points"] for entry in report["entries"])
+    )
+    assert report["raw_final_score"] == pytest.approx(
+        report["total_score"] - report["total_deduction"]
+    )
+    assert report["final_score"] == 69
 
 
 def test_score_report_skips_running_result_error_without_testcase():
@@ -296,9 +315,13 @@ def test_score_report_guaranteed_score_scales_deduction():
     assert report["guaranteed_score_text"] == "60"
     assert report["deductible_score"] == 40
     assert report["deductible_score_text"] == "40"
-    assert report["total_deduction"] == 13
+    assert report["total_deduction"] == pytest.approx(4 + 4 / 3 + 3 + 4)
+    assert report["total_deduction_text"] == "12.33"
+    assert report["raw_final_score_text"] == "87.67"
     assert report["final_score"] == 87
-    assert report["total_score"] - report["total_deduction"] == report["final_score"]
+    assert sum(
+        entry["deducted_points"] for entry in report["entries"]
+    ) == pytest.approx(report["total_deduction"])
     assert sum(entry["max_points"] for entry in report["entries"]) == pytest.approx(40)
 
 
@@ -313,7 +336,11 @@ def test_score_report_cannot_fall_below_guaranteed():
     assert report["guaranteed_score"] == 60
     assert report["deductible_score"] == 40
     assert report["total_deduction"] == 40
+    assert report["raw_final_score"] == 60
     assert report["final_score"] == 60
+    assert sum(
+        entry["deducted_points"] for entry in report["entries"]
+    ) == pytest.approx(report["total_deduction"])
 
 
 @pytest.mark.parametrize("total_score", [0, 50, 60])
@@ -416,9 +443,13 @@ def test_score_report_floors_float_drift_to_integer():
     # raw = 39.99999999999999；没有 epsilon 时 floor 会得到 39。
     assert report["final_score"] == 40
     assert report["final_score_text"] == "40"
-    assert report["total_deduction"] == 60
+    assert report["total_deduction"] == pytest.approx(60)
     assert report["total_deduction_text"] == "60"
-    assert report["total_score"] - report["total_deduction"] == report["final_score"]
+    assert report["raw_final_score"] == pytest.approx(40)
+    assert report["raw_final_score_text"] == "40"
+    assert sum(
+        entry["deducted_points"] for entry in report["entries"]
+    ) == pytest.approx(report["total_deduction"])
 
 
 @pytest.mark.parametrize(
@@ -563,8 +594,10 @@ def test_build_comment_prompt_uses_report_and_hides_contents():
         word, ast, sandbox, meaning, report["final_score"], report
     )
 
+    assert "实际扣分合计：30.83" in prompt
+    assert "未取整得分：69.17" in prompt
     assert "最终得分：69" in prompt
-    assert "扣分合计：31" in prompt
+    assert "不得用总分减最终得分反推扣分合计" in prompt
     assert "格式错误：扣 10 分" in prompt
     assert "章节缺失：扣 3.33 分" in prompt
     assert "未参与评分" in prompt

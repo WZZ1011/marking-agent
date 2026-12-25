@@ -42,26 +42,28 @@
 
 ### 3.1 核心字段
 
-| 字段                    | 类型       | 含义                                       |
-|-----------------------|----------|------------------------------------------|
-| `total_score`         | `int`    | 专题总分，必须大于保底分 `60`                        |
-| `submission_complete` | `bool`   | 是否同时提交了非空文档和非空源码                         |
-| `guaranteed_score`    | `int`    | 本次实际生效的保底分：完整提交且总分大于 60 时为 60，否则为 0      |
+| 字段                    | 类型       | 含义                                  |
+|-----------------------|----------|-------------------------------------|
+| `total_score`         | `int`    | 专题总分，必须大于保底分 `60`                   |
+| `submission_complete` | `bool`   | 是否同时提交了非空文档和非空源码                    |
+| `guaranteed_score`    | `int`    | 本次实际生效的保底分：总分大于 60 时为 60     |
 | `deductible_score`    | `float`  | 本次可扣分总额：`total_score - guaranteed_score` |
-| `weight_percent`      | `int`    | 规则权重百分比                                  |
-| `max_level`           | `int`    | 该规则最高扣分等级，必须大于 0                         |
-| `de_level`            | `number` | 当前事实映射出的扣分等级，规范范围为 `0..max_level`        |
-| `max_points`          | `float`  | 该规则最多可扣的分数                               |
-| `unit_points`         | `float`  | 每提高一个扣分等级对应的分数                           |
-| `deducted_points`     | `float`  | 该规则实际扣除的分数                               |
-| `final_score`         | `int`    | 全专题最终得分                                  |
+| `weight_percent`      | `int`    | 规则权重百分比                             |
+| `max_level`           | `int`    | 该规则最高扣分等级，必须大于 0                    |
+| `de_level`            | `number` | 当前事实映射出的扣分等级，规范范围为 `0..max_level`   |
+| `max_points`          | `float`  | 该规则最多可扣的分数                          |
+| `unit_points`         | `float`  | 每提高一个扣分等级对应的分数                      |
+| `deducted_points`     | `float`  | 该规则实际扣除的分数                          |
+| `total_deduction`     | `number` | 逐项扣分之和，保留未取整值                       |
+| `raw_final_score`     | `number` | `total_score - total_deduction`     |
+| `final_score`         | `int`    | 全专题最终展示得分（整数，未取整得分向下取整）             |
 
 ### 3.2 计算公式
 
 提交完整性的判定：批阅时检查文档文件和源码文件是否都存在且大小大于 0。批量导入缺少源码(.c或者.cpp)时生成的 0 字节 `.cpp` 占位视为未提交完整。
 
 ```text
-guaranteed_score = 60  total_score > 60
+guaranteed_score = 60  当total_score > 60
 deductible_score = total_score - guaranteed_score
 
 max_points = weight_percent / 100 * deductible_score
@@ -79,13 +81,20 @@ final_score = floor(clamp(raw_final_score, 0, total_score) + epsilon)
 
 说明：
 
-- 完整提交时扣分只在 `total_score - 60` 的范围内进行，最终得分不会低于 `60`；
-- 提交不完整时不享受保底（`guaranteed_score=0`），仍按总分正常扣分，不是直接记 0 分；
+- 扣分只在 `total_score - 60` 的范围内进行，最终得分不会低于 `60`；
 - `de_level` 超过 `max_level` 时按满级处理；
 - 权重为 0 时，`de_level` 仍可大于 0，用于说明“发现了问题但该维度不计分”；
 - 最终分数向下取整；
 - `epsilon` 用于吸收浮点累加误差；
 - 逐项扣分保留未取整值，报告中的总分、总扣分和最终得分必须满足：
+
+```text
+total_deduction = sum(deducted_points)
+raw_final_score = total_score - total_deduction
+final_score = floor(clamp(raw_final_score, 0, total_score) + epsilon)
+```
+
+- 最终得分是展示分，扣分合计不得由最终得分反推。
 
 
 ### 3.3 示例
@@ -99,8 +108,6 @@ max_points = 20% * 40 = 8
 unit_points = 8 / 4 = 2
 deducted_points = 2 * 2 = 4
 ```
-
-若提交不完整，则 `guaranteed_score=0`、`deductible_score=100`，同一规则扣 `10` 分。
 
 若该规则 `status=skipped`，则 `de_level=0`、`deducted_points=0`，不能因基础设施异常扣学生分。
 
@@ -373,7 +380,7 @@ deducted_points = 2 * 2 = 4
 4. `max_level` 不得为 0；
 5. 系统异常不能变成学生错误；
 6. `count` 的含义必须在该规则内单一且可验证；
-7. 逐项扣分之和经最终取整后必须与总分差额一致；
+7. 逐项扣分之和等于扣分合计；最终得分等于未取整得分向下取整，扣分合计不得由最终得分反推；
 8. 一条规则的迁移不能无意改变其他五条评分规则的得分。
 
 ## 8. 测试要求
@@ -393,7 +400,7 @@ deducted_points = 2 * 2 = 4
 完整评分还需验证：
 
 - 六条评分规则的排序和完整占位；`report_code_match` 不作为 entry；
-- 总分、扣分合计、最终得分之间的一致性；
+- 逐项扣分之和、扣分合计、未取整得分、最终得分之间的一致性；
 - 浮点误差不会导致错误扣分；
 - 最终得分不会小于 0 或大于 `total_score`；
 - 最终得分不会低于生效保底分（60）

@@ -257,8 +257,9 @@ def _report_prompt(report: dict) -> str:
         "",
         "【评分结果】",
         f"总分：{_score_text(report.get('total_score'))}",
-        f"最终得分：{report.get('final_score_text') or _score_text(report.get('final_score'))}",
-        f"扣分合计：{report.get('total_deduction_text') or _score_text(report.get('total_deduction'))}",
+        f"实际扣分合计：{report.get('total_deduction_text') or _score_text(report.get('total_deduction'))}（逐项扣分之和）",
+        f"未取整得分：{report.get('raw_final_score_text') or _score_text(report.get('raw_final_score'))}（总分 - 实际扣分合计）",
+        f"最终得分：{report.get('final_score_text') or _score_text(report.get('final_score'))}（展示分，未取整得分向下取整）",
     ]
     if report.get("guaranteed_score"):
         lines.append(
@@ -328,7 +329,9 @@ def _report_prompt(report: dict) -> str:
 
     lines.extend([
         "【写作要求】",
-        "1. 先写最终得分与总分，再按扣分明细逐条写：问题、扣了多少分、改进建议。",
+        "1. 先写最终得分与总分，再按扣分明细逐条写：问题、扣了多少分、改进建议。"
+        "如需在评语中说明扣分合计，必须引用“实际扣分合计”，"
+        "不得自行用总分与最终得分相减。",
         "2. 扣分数字必须与明细完全一致，不得自行计算、四舍五入或新增扣分项；"
         "『说明：共 N 项』指未满足的检查项数量，『共 N 处』指命中位置数，"
         "两者含义不同，不得相加或换算。",
@@ -350,6 +353,11 @@ def _report_prompt(report: dict) -> str:
         "不得改写成“使用了系统排序函数”等禁用写法。",
         "11. 明细中没有列出的检查项一律视为未发现问题，不得推测或补充；"
         "不得把一个专题的命中项写到另一个专题下。",
+        "12. 最终得分是面向学生的整数展示分，由未取整得分向下取整得到；"
+        "实际扣分合计是各扣分项之和。不得用总分减最终得分反推扣分合计，"
+        "不得把取整差额写成扣分项、加分项或修改最终得分；如需解释，"
+        "只能说明“最终得分按规则向下取整”，不得在评语中写出"
+        "“未取整得分”“取整差额”等内部计算术语。",
     ])
     return "\n".join(lines)
 

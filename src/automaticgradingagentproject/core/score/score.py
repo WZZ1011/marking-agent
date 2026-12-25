@@ -255,8 +255,10 @@ def score_report(
 
     ``score_`` 的浮点累加顺序必须保持不变：不同顺序相加可能产生末位差异。
     因此这里复刻原来的四段遍历，只额外记录每次 ``calculation_deduction``
-    调用前后的差值。最终得分向下取整（epsilon 吸收浮点误差），扣分合计按
-    ``total_score - final_score`` 反推；逐项明细保留未取整值。
+    调用前后的差值。逐项扣分与扣分合计保留未取整值，``total_deduction``
+    等于逐项扣分之和；``raw_final_score = total_score - total_deduction``；
+    ``final_score`` 是展示分，等于 ``raw_final_score`` 经 clamp 后向下取整
+    （epsilon 吸收浮点误差），不再由展示分反推扣分合计。
 
     只要总分高于保底分，各规则就只在 ``total_score - effective_guaranteed``
     的范围内分摊扣分；总分不高于保底分时，保底不生效。
@@ -491,10 +493,11 @@ def score_report(
             compile_entry["comment_label"] = "编译检查"
 
     ordered_entries = [entries[rule] for rule in SCORING_RULE_TYPES]
-    # 逐项扣分保留未取整值（entries[].deducted_points），仅最终得分取整。
-    final_score = _floored_final_score(total_score, deduction)
-    # 报告必须满足 总分 - 扣分合计 = 得分，扣分合计按取整后的得分反推。
-    total_deduction = total_score - final_score
+    # 扣分合计保留未取整的真实扣分，等于逐项扣分之和，不再从展示分反推。
+    total_deduction = deduction
+    raw_final_score = total_score - total_deduction
+    # 最终得分是面向学生的整数展示分：未取整得分 clamp 后向下取整。
+    final_score = _floored_final_score(total_score, total_deduction)
 
     contents = (
         word_parsing_return.get("contents")
@@ -508,10 +511,12 @@ def score_report(
         "guaranteed_score_text": _format_points(effective_guaranteed),
         "deductible_score": deductible_score,
         "deductible_score_text": _format_points(deductible_score),
-        "final_score": final_score,
-        "final_score_text": _format_points(final_score),
         "total_deduction": total_deduction,
         "total_deduction_text": _format_points(total_deduction),
+        "raw_final_score": raw_final_score,
+        "raw_final_score_text": _format_points(raw_final_score),
+        "final_score": final_score,
+        "final_score_text": _format_points(final_score),
         "chapters": chapters,
         "entries": ordered_entries,
     }

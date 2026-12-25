@@ -38,17 +38,9 @@ class SandboxConfig:
         约束：
         - 数字型环境变量（超时/内存/pids/上限）配错时**直接抛 ValueError**，
           不要静默退回默认值——安全相关的参数猜错，比启动时就报错更糟。
-        - .env 已被 .gitignore 排除；要读它得用 python-dotenv。
-          注意 pyproject.toml 里声明的包名写的是 `dotenv`（非官方名），
-          实际安装的是 `python-dotenv`，导入写法是 `from dotenv import load_dotenv`。
+        - .env 由包入口 `automaticgradingagentproject/__init__.py` 统一加载，
+          这里直接读取环境变量即可。
         """
-        try:
-            from dotenv import load_dotenv
-        except ImportError:
-            # 没装 python-dotenv 时仍然支持真正的环境变量
-            pass
-        else:
-            load_dotenv()
 
         def _read_float(name: str, default: float) -> float:
             raw = os.getenv(name)

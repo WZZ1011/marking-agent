@@ -31,6 +31,9 @@ class ParserRuntimeError(RuntimeError):
 
 
 def walk(node):
+    # 缺字段时返回空序列，避免规则在异常语法形状上抛 AttributeError。
+    if node is None:
+        return
     pending = [node]
     while pending:
         current = pending.pop()
@@ -44,6 +47,11 @@ def text(node):
 
 def nodes(node, *kinds):
     return [item for item in walk(node) if item.type in kinds]
+
+
+def canonical(name):
+    """比较标识符时忽略大小写与空白，避免 Swap / swap 这类写法差异造成漏判。"""
+    return re.sub(r"\s+", "", name or "").lower()
 
 
 def parse(source: str, language="cpp"):
@@ -127,3 +135,50 @@ def members(root):
                 if ident is not None and ident.type == "field_identifier":
                     fields[text(ident).lower()] = (typ, decl)
         yield text(record.child_by_field_name("name")), fields
+
+
+def _declarator_name(decl):
+    ident = decl
+    while ident is not None and ident.type not in {"identifier", "field_identifier"}:
+        if ident.type == "function_declarator":
+            return ""
+        ident = ident.child_by_field_name("declarator")
+    return text(ident) if ident is not None else ""
+
+
+def _indirect_param(param):
+    """形参是否通过指针、引用或数组间接访问数据。"""
+    decl = param.child_by_field_name("declarator")
+    return decl is not None and any(
+        item.type in {"pointer_declarator", "reference_declarator", "array_declarator"} for item in walk(decl))
+
+
+def _indirect_write(left):
+    """赋值左侧是否经由解引用、下标或成员访问写回数据。"""
+    return left is not None and any(
+        item.type in {"pointer_expression", "subscript_expression", "field_expression"} for item in walk(left))
+
+
+def exchangers(root):
+    """返回通过两个形参写回数据的函数名集合，不依赖函数名本身。
+
+    学生常用自定义名字的交换函数（Swap、exchange、mySwap…），只按名字匹配会漏判。
+    """
+    names = set()
+    for fn in nodes(root, "function_definition"):
+        params = set()
+        for param in nodes(fn, "parameter_declaration"):
+            if _indirect_param(param):
+                name = _declarator_name(param.child_by_field_name("declarator"))
+                if name:
+                    params.add(name)
+        if len(params) < 2:
+            continue
+        written = set()
+        for assign in nodes(fn, "assignment_expression"):
+            left = assign.child_by_field_name("left")
+            if _indirect_write(left):
+                written |= {text(item) for item in nodes(left, "identifier")} & params
+        if len(written) >= 2:
+            names.add(canonical(function_name(fn)))
+    return names

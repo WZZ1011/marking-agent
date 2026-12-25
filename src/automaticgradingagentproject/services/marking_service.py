@@ -33,6 +33,11 @@ from automaticgradingagentproject.core.score.rule_types import (
     validate_rule_weights,
 )
 from automaticgradingagentproject.core.score.score import GUARANTEED_SCORE
+from automaticgradingagentproject.core.xlsx import (
+    MarkingResultRow,
+    build_results_workbook,
+    marking_status,
+)
 from automaticgradingagentproject.core.zip_importer import StudentUnit, parse_batch
 from automaticgradingagentproject.models import marking
 from automaticgradingagentproject.models.import_issue import ImportIssue
@@ -55,6 +60,7 @@ def _get_or_create_student(
     student_name: str,
     *,
     source: StudentSourceEnum = StudentSourceEnum.MANUAL,
+    class_name: str | None = None,
 ) -> Student:
     """按学号查学生档案；不存在则挂到当前老师名下。
 
@@ -64,11 +70,14 @@ def _get_or_create_student(
     source=BATCH 时批量导入的包名视为系统权威：库中来源为 manual 的档案
     静默更新姓名并升级为 batch；来源已是 batch 且姓名不同，才判姓名冲突。
     单份上传保持 source=MANUAL，不覆盖库中姓名。
+
+    class_name 仅在新建档案或库中班级为空时写入，不覆盖已有班级。
     """
     student_id = (student_id or "").strip()
     student_name = (student_name or "").strip()
     if not student_id or not student_name:
         raise ValueError("学号和姓名不能为空")
+    normalized_class = (class_name or "").strip() or None
 
     student = db.execute(
         select(Student).where(Student.student_id == student_id)
@@ -79,6 +88,7 @@ def _get_or_create_student(
             name=student_name,
             teacher_id=teacher_id,
             source=source.value,
+            class_name=normalized_class,
         )
         db.add(student)
         db.flush()
@@ -88,6 +98,8 @@ def _get_or_create_student(
         raise StudentOwnedByOtherTeacher(student_id)
     if student.teacher_id is None:
         student.teacher_id = teacher_id
+    if normalized_class and not (student.class_name or "").strip():
+        student.class_name = normalized_class
 
     if source is StudentSourceEnum.BATCH:
         current = student.source or StudentSourceEnum.MANUAL.value
@@ -339,7 +351,8 @@ def _upsert_submission(
 
 def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
                              teacher_id: int, student_id: str,
-                             student_name: str, topic_id: int, db: Session):
+                             student_name: str, topic_id: int, db: Session,
+                             class_name: str | None = None):
     """上传word文档和源代码；同一学生同一专题再次上传时覆盖原记录。
 
     Args:
@@ -350,6 +363,7 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
         student_name (str): 学生姓名（仅建档时使用）
         topic_id (int): 对应的专题
         db (Session): 数据库会话
+        class_name (str | None): 班级；仅新建或库中班级为空时写入
 
     Returns:
         {"doc_id": int, "code_id": int, "overwritten": bool}
@@ -362,7 +376,7 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
     # 一次事务：学生档案、作业行与评论行要么全部落库，要么全部回滚
     try:
         student = _get_or_create_student(
-            db, teacher_id, student_id, student_name
+            db, teacher_id, student_id, student_name, class_name=class_name
         )
         doc_id, code_id, overwritten, old_paths = _upsert_submission(
             db, student, document, source_code, topic_id
@@ -386,7 +400,7 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
 
 
 def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
-                 teacher_id: int) -> dict:
+                 teacher_id: int, class_name: str | None = None) -> dict:
     """批量导入一个专题下的学生作业 zip。
 
     每个学生独立事务：某个学生失败只回滚该生并清理已落盘文件，不影响其他人。
@@ -431,7 +445,9 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
             continue
 
         try:
-            item, reason = _import_unit(db, unit, topic_id, teacher_id)
+            item, reason = _import_unit(
+                db, unit, topic_id, teacher_id, class_name=class_name
+            )
         except StudentNameMismatch as exc:
             db.rollback()
             reason = ImportIssueReasonEnum.NAME_MISMATCH
@@ -450,6 +466,11 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
             continue
         except Exception as exc:
             db.rollback()
+            logger.exception(
+                "批量导入单生失败 student_id=%s source_name=%s",
+                unit.student_id,
+                unit.source_name,
+            )
             reason = ImportIssueReasonEnum.SYSTEM_ERROR
             item = _batch_item(
                 unit,
@@ -482,7 +503,9 @@ def upload_batch(db: Session, zip_bytes: bytes, topic_id: int,
 
 
 def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
-                 teacher_id: int) -> tuple[dict, ImportIssueReasonEnum | None]:
+                 teacher_id: int,
+                 class_name: str | None = None,
+                 ) -> tuple[dict, ImportIssueReasonEnum | None]:
     """导入单个学生；返回 (item, 需要落库的问题原因)。
 
     失败时抛异常由 upload_batch 统一处理。问题行不在本函数的事务内写，
@@ -508,6 +531,7 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
             unit.student_id,
             unit.student_name,
             source=StudentSourceEnum.BATCH,
+            class_name=class_name,
         )
 
         doc_saved = save_bytes(docx.data, docx.original_name)
@@ -1070,4 +1094,46 @@ def delete_topic(db:Session,topic_id:int)->dict:
          db.rollback()
          raise
     return {"ok":"true"}
+
+
+def export_marking_results(db: Session, topic_id: int) -> bytes:
+    """把一个专题下所有学生的批阅结果导出为 xlsx 字节流。
+
+    Args:
+        db (Session): 数据库会话
+        topic_id (int): 要导出的专题id
+
+    Raises:
+        TopicNotFound: 专题不存在
+
+    Returns:
+        bytes: xlsx 文件内容；该专题没有结果时是仅含表头的文件
+    """
+    topic = markingdao.TopicDao(db).get(topic_id)
+    if topic is None:
+        raise TopicNotFound(topic_id)
+
+    # 与 get_marking_result 一致：只导出关联作业仍存在的行，排除孤儿记录。
+    rows = db.scalars(
+        select(marking.LLMComment)
+        .where(
+            marking.LLMComment.topic_id == topic_id,
+            marking.LLMComment.document_id.in_(select(marking.Document.id)),
+            marking.LLMComment.code_id.in_(select(marking.Code.id)),
+        )
+        .order_by(marking.LLMComment.student_id, marking.LLMComment.id)
+    ).all()
+
+    return build_results_workbook(
+        MarkingResultRow(
+            student_name=row.student_name,
+            student_id=row.student_id,
+            topic_name=topic.name,
+            score=row.score,
+            comment=row.comment or "",
+            status=marking_status(row.comment, row.error_message),
+        )
+        for row in rows
+    )
+
 

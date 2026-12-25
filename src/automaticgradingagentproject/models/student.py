@@ -26,4 +26,6 @@ class Student(Base):
         default=StudentSourceEnum.MANUAL.value,
         server_default=StudentSourceEnum.MANUAL.value,
     )
+    # 班级；历史档案/首次导入前为空，class 是 Python 关键字，属性用 class_name。
+    class_name = Column("class", String, nullable=True)
     created_at = Column(DateTime, server_default=func.now())

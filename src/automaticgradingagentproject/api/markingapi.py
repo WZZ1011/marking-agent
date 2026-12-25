@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
@@ -10,7 +11,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from automaticgradingagentproject.core import auth
@@ -33,6 +34,10 @@ from automaticgradingagentproject.services import marking_service
 
 marking_router = APIRouter(prefix="/marking")
 
+_XLSX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
+
 
 def _cleanup_uploads(*saved) -> None:
     for item in saved:
@@ -45,7 +50,8 @@ def upload(db: Annotated[Session, Depends(get_db)],
            current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
            document: Annotated[UploadFile, File()],
            source_code: Annotated[UploadFile, File()],
-           topic_id: int = Form(...)):
+           topic_id: int = Form(...),
+           student_class: str | None = Form(None, alias="class")):
     """老师上传单个学生的报告与源码；姓名/学号从文件名解析，新学生自动建档。"""
     document_saved = save_upload_file(document)
     source_saved = None
@@ -62,6 +68,7 @@ def upload(db: Annotated[Session, Depends(get_db)],
             identity.name,
             topic_id,
             db,
+            class_name=student_class,
         )
     except PermissionError as exc:
         _cleanup_uploads(document_saved, source_saved)
@@ -80,13 +87,16 @@ def upload(db: Annotated[Session, Depends(get_db)],
 def upload_batch(db: Annotated[Session, Depends(get_db)],
                  current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
                  file: Annotated[UploadFile, File()],
-                 topic_id: int = Form(...)):
+                 topic_id: int = Form(...),
+                 student_class: str | None = Form(None, alias="class")):
     """老师一次导入一个专题下所有学生的作业 zip。"""
     data = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="zip 文件过大")
     try:
-        return marking_service.upload_batch(db, data, topic_id, current_teacher.id)
+        return marking_service.upload_batch(
+            db, data, topic_id, current_teacher.id, class_name=student_class
+        )
     except TopicNotFound as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
@@ -242,6 +252,26 @@ def get_code(code_id: int,
         path=file_path,
         filename=code.file_name or file_path.name,
         media_type="application/octet-stream",
+    )
+
+
+@marking_router.get("/export_results")
+def export_results(
+        db: Annotated[Session, Depends(get_db)],
+        current_teacher: Annotated[Teacher, Depends(auth.get_current_teacher)],
+        topic_id: int = Query(..., ge=1, description="要导出的专题ID")):
+    """把一个专题下所有学生的批阅结果导出为 xlsx 文件下载。"""
+    try:
+        content = marking_service.export_marking_results(db, topic_id)
+    except TopicNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=_XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="marking_results_topic{topic_id}.xlsx"'
+        },
     )
 
 

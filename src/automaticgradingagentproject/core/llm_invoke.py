@@ -41,10 +41,12 @@ def build_comment_prompt(material_doc: object = None, material_ast: object = Non
                          material_meaning: object = None,
                          score: object = None,
                          report: dict | None = None) -> str:
-    """构造评语提示词；有确定性评分报告时只引用报告，不再让模型推算分数。"""
+    """构造评语提示词；有确定性评分报告时只引用报告，不再让模型推算分数。
+        作为公开函数的原因是他会被单独测试
+    """
     if isinstance(report, dict):
-        return _report_prompt(report)
-    return _legacy_prompt(
+        return _build_report_comment_prompt(report)
+    return _build_legacy_comment_prompt(
         material_doc, material_ast, material_sandbox, material_meaning, score
     )
 
@@ -65,7 +67,9 @@ async def llm_comment_(
 
 
 def parse_meaning_grade(text: str | None) -> MeaningGradeEnum | None:
-    """从模型输出中提取 A/B/C；兼容 "a"、"A档"、"B+"、"答案：C" 等写法。"""
+    """从模型输出中提取 A/B/C；兼容 "a"、"A档"、"B+"、"答案：C" 等写法。
+       作为公开函数的原因是他会被测试，因为他是模型非结构输出的解析校验边界，是评分正确性的关键点。
+    """
     if not isinstance(text, str):
         return None
     normalized = text.strip().upper()
@@ -91,7 +95,7 @@ async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
     """
     contents = material_doc.get("contents") if isinstance(material_doc, dict) else None
     if not contents:
-        return _meaning_report("缺少文档章节内容，无法进行语义分析")
+        return _skipped_meaning_result("缺少文档章节内容，无法进行语义分析")
 
     prompt = (
         "请判断下面这份学生数据结构报告的逻辑自洽性，只需要输出 A、B、C 中的一个字母。\n\n"
@@ -114,14 +118,14 @@ async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
         grade = parse_meaning_grade(raw)
     except Exception as exc:  # 语义分析失败不应让整条批阅失败
         logger.exception("语义分析调用失败：%s", exc)
-        return _meaning_report(f"语义分析调用失败：{exc}")
+        return _skipped_meaning_result(f"语义分析调用失败：{exc}")
 
     if grade is None:
         logger.warning(
             "语义分析结果无法识别，未返回 A/B/C，原始输出：%s",
             repr(raw)[:200],
         )
-        return _meaning_report("语义分析结果无法识别，未返回 A/B/C")
+        return _skipped_meaning_result("语义分析结果无法识别，未返回 A/B/C")
 
     return {
         RuleTypeEnum.MEANING_ANALYSIS.value: {
@@ -132,7 +136,9 @@ async def llm_meaning_analysis(material_doc: dict, material_ast: dict,
 
 
 def parse_chapter_reviews(text: object) -> list[dict] | None:
-    """校验并规范化模型返回的章节复核列表；没有有效项时返回 ``None``。"""
+    """校验并规范化模型返回的章节复核列表；没有有效项时返回 ``None``。
+        作为公开函数的理由同parse_meaning_grade
+    """
     payload = _extract_json_object(text)
     if not isinstance(payload, dict):
         return None
@@ -170,7 +176,7 @@ async def llm_chapter_reconsider(full_text: str, material_doc: dict) -> dict:
     返回 ``{"reviews": list[dict], "error_message": str | None}``。调用失败、
     输出无法解析时返回空 reviews 和错误信息，由调用方保持原判。
     """
-    candidates = _chapter_candidates(material_doc)
+    candidates = _extract_missing_chapter_candidates(material_doc)
     if not isinstance(full_text, str) or not full_text.strip():
         return {
             "reviews": [],
@@ -186,7 +192,7 @@ async def llm_chapter_reconsider(full_text: str, material_doc: dict) -> dict:
         "你是批阅助教。下面是一份学生报告全文，以及解析器判定为“缺失”的章节候选名单。\n"
         "请只核对候选名单中的章节是否真的存在于全文中。\n\n"
         "候选章节：\n"
-        f"{_chapter_candidate_lines(candidates)}\n\n"
+        f"{_build_chapter_candidate_prompt_block(candidates)}\n\n"
         "判定规则：\n"
         "1. 只判断候选名单中的章节，不要新增、不要修改名单。\n"
         "2. 如果全文存在该章节的标题或语义明确的对应内容，present 为 true；否则为 false。\n"
@@ -217,7 +223,25 @@ async def llm_chapter_reconsider(full_text: str, material_doc: dict) -> dict:
     return {"reviews": reviews, "error_message": None}
 
 
-def _score_text(value: object) -> str:
+def _format_score_number(value: object) -> str:
+    """把分数值转成提示词中展示的文本，总是返回 str。
+
+       规则：
+       - int / float：保留至多 2 位小数并去掉末尾 0，整数不带小数点；
+         与整数相差 < 1e-9 时视为整数。
+       - bool / None：直接 str()，即 "True" / "False" / "None"。
+       - 其他（含 str）：原样 str()，不解析也不改动。
+
+       示例：
+           70      -> "70"
+           70.0    -> "70"
+           69.996  -> "70"
+           69.994  -> "69.99"
+           1.50    -> "1.5"
+           0.004   -> "0.004"  # 注意：round(0.004, 2) 为 0.0 -> "0"
+           None    -> "None"
+           "80分"  -> "80分"
+       """
     if isinstance(value, bool) or value is None:
         return str(value)
     if isinstance(value, (int, float)):
@@ -254,7 +278,21 @@ def _glossary_lines(entries: list[dict]) -> list[str]:
     return [f"- {name} = {_INTERNAL_TERM_LABELS[name]}" for name in used]
 
 
-def _render_items(items: object) -> str:
+def _summarize_check_items(items: object) -> str:
+    """把评分条目的检查项渲染成一行提示词文本，始终返回 str。
+
+        输入 items 通常是 ``[{"label"/"name": str, "count": int | None}, ...]``：
+        - 非 list 返回空串；
+        - 跳过非 dict 项、``count == 0`` 的项，以及没有 label/name 的项；
+        - 名称优先取 ``label``，没有则回退 ``name``；
+        - ``count`` 不为 None 时渲染为 ``名称 ×次数``，否则只输出名称；
+        - 有效项用中文分号“；”连接；没有有效项时返回空串。
+
+        示例：
+            [{"label": "文件命名", "count": 1},
+             {"name": "行间距", "count": 0},
+             {"name": "页码格式"}] -> "文件命名 ×1；页码格式"
+        """
     if not isinstance(items, list):
         return ""
     parts = []
@@ -315,14 +353,28 @@ def _render_ast_details(items: object) -> list[str]:
     return lines
 
 
-def _render_messages(messages: object) -> str:
+def _join_messages(messages: object) -> str:
     if isinstance(messages, list) and messages:
         return "；".join(str(message) for message in messages)
     return ""
 
 
-def _render_entry_details(entry: dict) -> list[str]:
-    """把详情渲染成可直接写入提示词的行（已带缩进）。"""
+def _build_entry_detail_lines(entry: dict) -> list[str]:
+    """为评分报告中的单条 entry 生成提示词里的带缩进详情行。
+
+    返回的每一行都已带缩进，调用方可直接 extend 到提示词中；没有可展示
+    内容时返回空列表（不输出空详情）。
+
+    按 entry["rule"] 分支：
+    - "ast_error"：委托 _build_ast_detail_lines，首行接在“详情：”后，
+      后续专题行继续缩进；
+    - "chapter_missing"：只列 final 缺失章节名（复核信息在 entry["note"]）；
+    - "meaning_analysis"：不渲染 items（档位已在说明中）；
+    - 其他 rule：渲染 items 与 messages。
+
+    最后统一补充 details 字典里的 pass_rate、compilation_error_message，
+    以及 error_message（该 entry 有 skip_reason 时不重复输出错误）。
+    """
     rule = entry.get("rule")
 
     if rule == "ast_error":
@@ -349,10 +401,10 @@ def _render_entry_details(entry: dict) -> list[str]:
 
     # 语义档位已在说明中，不再重复“B 档 ×1”。
     if rule != "meaning_analysis":
-        items = _render_items(entry.get("items"))
+        items = _summarize_check_items(entry.get("items"))
         if items:
             parts.append(items)
-        messages = _render_messages(entry.get("messages"))
+        messages = _join_messages(entry.get("messages"))
         if messages:
             parts.append(messages)
 
@@ -377,7 +429,16 @@ def _entry_label(entry: dict) -> str:
     )
 
 
-def _report_prompt(report: dict) -> str:
+def _build_report_comment_prompt(report: dict) -> str:
+    """根据确定性评分报告构造评语提示词。
+
+       仅使用 report 中的既定字段，不重新计算分数：
+         - entries 按 status 分为 deducted / ok / skipped / unavailable；
+         - comment_visible 为 False 的条目只用于对账，不进入评语；
+         - 内部标识仅在【术语对照】段落出现，禁止原样进入输出。
+
+       返回纯文本提示词，最终由 llm_comment_ 交给模型生成评语。
+       """
     entries = report.get("entries")
     if not isinstance(entries, list):
         entries = []
@@ -401,18 +462,18 @@ def _report_prompt(report: dict) -> str:
         "你是批阅老师。下面的评分结果和扣分明细由系统计算完成，是唯一事实来源。",
         "",
         "【评分结果】",
-        f"总分：{_score_text(report.get('total_score'))}",
-        f"最终得分：{report.get('final_score_text') or _score_text(report.get('final_score'))}",
-        f"扣分合计：{report.get('total_deduction_text') or _score_text(report.get('total_deduction'))}",
+        f"总分：{_format_score_number(report.get('total_score'))}",
+        f"最终得分：{report.get('final_score_text') or _format_score_number(report.get('final_score'))}",
+        f"扣分合计：{report.get('total_deduction_text') or _format_score_number(report.get('total_deduction'))}",
     ]
     if report.get("guaranteed_score"):
         lines.append(
             "保底分："
-            f"{report.get('guaranteed_score_text') or _score_text(report.get('guaranteed_score'))}"
+            f"{report.get('guaranteed_score_text') or _format_score_number(report.get('guaranteed_score'))}"
         )
         lines.append(
             "可扣分总额："
-            f"{report.get('deductible_score_text') or _score_text(report.get('deductible_score'))}"
+            f"{report.get('deductible_score_text') or _format_score_number(report.get('deductible_score'))}"
         )
     lines.append("")
 
@@ -421,13 +482,13 @@ def _report_prompt(report: dict) -> str:
         for index, entry in enumerate(deducted, 1):
             lines.append(
                 f"{index}. {_entry_label(entry)}：扣 "
-                f"{entry.get('deducted_points_text') or _score_text(entry.get('deducted_points'))} 分"
+                f"{entry.get('deducted_points_text') or _format_score_number(entry.get('deducted_points'))} 分"
             )
             if entry.get("note"):
                 lines.append(f"   说明：{entry['note']}")
             if entry.get("weight_percent") == 0 and entry.get("de_level"):
                 lines.append("   说明：发现该模块问题，但该模块权重为 0，未扣分。")
-            details = _render_entry_details(entry)
+            details = _build_entry_detail_lines(entry)
             if details:
                 lines.extend(details)
     else:
@@ -499,10 +560,14 @@ def _report_prompt(report: dict) -> str:
     return "\n".join(lines)
 
 
-def _legacy_prompt(material_doc: object, material_ast: object,
+def _build_legacy_comment_prompt(material_doc: object, material_ast: object,
                    material_sandbox: object, material_meaning: object,
                    score: object) -> str:
-    # 旧调用方没有逐项明细：只列章节名，禁止模型编造每项分值。
+    """基于四份原始材料生成报告提示词
+       属于_build_report_comment_prompt的降级替代
+       旧调用方没有逐项明细：只列章节名，禁止模型编造每项分值。
+    """
+
     doc = material_doc if isinstance(material_doc, dict) else {}
     contents = doc.get("contents")
     chapters = []
@@ -525,7 +590,7 @@ def _legacy_prompt(material_doc: object, material_ast: object,
         f"{json.dumps(material_meaning, ensure_ascii=False, default=str, indent=2)}\n"
         f"{chapter_line}"
         f"以上是一个学生的数据结构报告和他各模块的错误反馈，他的得分是"
-        f"{_score_text(score)}，请你作为老师来写一段评价。\n"
+        f"{_format_score_number(score)}，请你作为老师来写一段评价。\n"
         "总要求：评价遵循简洁明了的风格，先说明得分与总体情况，"
         "然后就各模块展开分析与建议，最后鼓励并总结。\n"
         "不要用 Markdown，就用纯文本，用序号和间隔等方式来做分隔。\n"
@@ -537,8 +602,24 @@ def _legacy_prompt(material_doc: object, material_ast: object,
     )
 
 
-def _meaning_report(message: str) -> dict:
-    """语义分析不可用时返回的错误报告，score_ 会跳过该模块扣分。"""
+def _skipped_meaning_result(message: str) -> dict:
+    """构造语义分析被跳过时的结果，供评分层直接消费。
+
+    返回结构与成功结果同形（键为 RuleTypeEnum.MEANING_ANALYSIS.value，
+    即 "meaning_analysis"）::
+
+        {
+            "meaning_analysis": {
+                "status": "skipped",
+                "error_message": reason,
+            }
+        }
+
+    status="skipped" 表示该模块本次未得出 A/B/C 档位，评分层据此跳过
+    该模块的扣分，而不是按满分或零分处理；error_message 仅用于排查和展示。
+
+    调用时机：缺少 contents、模型调用异常、或模型输出无法解析出 A/B/C。
+    """
     return {
         RuleTypeEnum.MEANING_ANALYSIS.value: {
             "status": "skipped",
@@ -548,9 +629,19 @@ def _meaning_report(message: str) -> dict:
 
 
 def _extract_json_object(text: object) -> dict | None:
-    """从模型输出中提取一个 JSON 对象，失败时返回 ``None``。
+    """从模型输出文本中宽松提取一个 JSON 对象，供 parse_chapter_reviews 使用。
 
-    兼容纯 JSON、Markdown 代码围栏、前后带解释文字以及嵌套花括号。
+    模型返回可能带 Markdown 代码围栏、前后解释文字或嵌套花括号，本函数只负责
+    找到并解析出对象，不校验任何字段名或字段类型，失败一律返回 None、不抛异常。
+
+    查找顺序与优先级：
+    1. 依次尝试每个 Markdown 代码围栏（json 或空语言标识）内的文本；
+    2. 再尝试整段文本；
+    3. 整段解析失败时，从每个 '{' 位置做 raw_decode，取首个能解析的对象。
+    只接受 dict：合法 JSON 但顶层是数组、字符串、数字等非对象时同样返回 None。
+    若围栏内本身是合法非对象 JSON，会直接返回 None，不会继续尝试后续候选。
+
+    入参不是非空字符串时直接返回 None。
     """
     if not isinstance(text, str) or not text.strip():
         return None
@@ -583,8 +674,20 @@ def _extract_json_object(text: object) -> dict | None:
     return None
 
 
-def _chapter_candidates(material_doc: dict) -> list[str]:
-    """从文档契约中取出去重后的缺失章节候选名单。"""
+def _extract_missing_chapter_candidates(material_doc: dict) -> list[str]:
+    """从文档校验结果中提取待复核的缺失章节候选名，保持出现顺序去重。
+
+    数据来源为 ``material_doc["chapter_missing"]`` 里的 ``missing`` 列表；
+    键同时兼容枚举成员和序列化后的字符串（JSON 场景），任一形态不合法
+    都直接返回空列表，不抛异常。
+
+    每个候选：
+    - 非字符串或仅空白的项会被跳过；
+    - 先经 canonical_chapter 规范化为标准章节名，无法规范化时退回原值 strip；
+    - 按首次出现顺序去重。
+
+    返回的名单只作为复核/提示词输入，不代表最终缺失结论。
+    """
     if not isinstance(material_doc, dict):
         return []
     payload = material_doc.get(RuleTypeEnum.CHAPTER_MISSING)
@@ -607,7 +710,16 @@ def _chapter_candidates(material_doc: dict) -> list[str]:
     return candidates
 
 
-def _chapter_candidate_lines(candidates: list[str]) -> str:
+def _build_chapter_candidate_prompt_block(candidates: list[str]) -> str:
+    """把缺失章节候选渲染成提示词中的多行候选清单。
+
+       每个候选占一行，形如 ``- 章节名（常见写法：别名1、别名2）``：
+       - 常见写法来自 CHAPTER_ALIASES，且会剔除与规范名自身相同的别名；
+       - 没有可用别名时不追加括号；
+       - 行间用换行符连接，末尾不带换行；空列表返回空串。
+
+       仅用于提示词展示，不参与章节匹配逻辑。
+       """
     lines = []
     for name in candidates:
         aliases = [

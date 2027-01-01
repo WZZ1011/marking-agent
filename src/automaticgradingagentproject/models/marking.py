@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -44,6 +45,11 @@ class Code(Base):
     content_hash = Column(String(64), unique=True, nullable=False)  # 去重靠 hash
     student_id = Column(String, index=True, nullable=False)
     topic_id =Column(Integer,index=True,nullable=False)
+    # 占位源码行：批量导入时学生未交 .c/.cpp，系统生成空文件占位。
+    # True 表示该生未提交真实源码，批阅时按"未提交源码"处理。
+    is_placeholder = Column(
+        Boolean, nullable=False, server_default="0", default=False
+    )
     created_at = Column(DateTime, server_default=func.now())
     __table_args__ = (
         Index('idx_code_student_topic', 'student_id', 'topic_id'),

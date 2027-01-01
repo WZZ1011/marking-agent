@@ -226,22 +226,24 @@ async def llm_chapter_reconsider(full_text: str, material_doc: dict) -> dict:
 def _format_score_number(value: object) -> str:
     """把分数值转成提示词中展示的文本，总是返回 str。
 
-       规则：
-       - int / float：保留至多 2 位小数并去掉末尾 0，整数不带小数点；
-         与整数相差 < 1e-9 时视为整数。
-       - bool / None：直接 str()，即 "True" / "False" / "None"。
-       - 其他（含 str）：原样 str()，不解析也不改动。
+    历史调用方曾使用 ``_score_text`` 这个名字，保留别名避免重复定义。
 
-       示例：
-           70      -> "70"
-           70.0    -> "70"
-           69.996  -> "70"
-           69.994  -> "69.99"
-           1.50    -> "1.5"
-           0.004   -> "0.004"  # 注意：round(0.004, 2) 为 0.0 -> "0"
-           None    -> "None"
-           "80分"  -> "80分"
-       """
+    规则：
+    - int / float：保留至多 2 位小数并去掉末尾 0，整数不带小数点；
+      与整数相差 < 1e-9 时视为整数。
+    - bool / None：直接 str()，即 "True" / "False" / "None"。
+    - 其他（含 str）：原样 str()，不解析也不改动。
+
+    示例：
+        70      -> "70"
+        70.0    -> "70"
+        69.996  -> "70"
+        69.994  -> "69.99"
+        1.50    -> "1.5"
+        0.004   -> "0.004"  # 注意：round(0.004, 2) 为 0.0 -> "0"
+        None    -> "None"
+        "80分"  -> "80分"
+    """
     if isinstance(value, bool) or value is None:
         return str(value)
     if isinstance(value, (int, float)):
@@ -533,6 +535,17 @@ def _build_report_comment_prompt(report: dict) -> str:
         lines.extend(glossary)
         lines.append("")
 
+    # 占位源码：在写作要求前显式注入"未提交源码"事实，避免模型把代码类扣分
+    # 写成编译错误或代码缺陷。
+    if report.get("is_placeholder"):
+        lines.append("【重要事实】")
+        lines.append(
+            "该生未提交源码（.c/.cpp），系统仅批阅其报告。"
+            "代码类检查（AST、编译、运行）的扣分原因均为"
+            "“未提交源码”，不得描述为编译错误或代码缺陷。"
+        )
+        lines.append("")
+
     lines.extend([
         "【写作要求】",
         "1. 先写最终得分与总分，再按扣分明细逐条写：问题、扣了多少分、改进建议。"
@@ -565,6 +578,14 @@ def _build_report_comment_prompt(report: dict) -> str:
         "只能说明“最终得分按规则向下取整”，不得在评语中写出"
         "“未取整得分”“取整差额”等内部计算术语。",
     ])
+
+    # 占位源码：追加专属写作要求，确保评语开头固定声明未提交源码。
+    if report.get("is_placeholder"):
+        lines.append(
+            "13. 本生未提交源码：评语第一句必须是"
+            "“该生未提交源码，本次仅批阅报告”，随后再按扣分明细展开；"
+            "不得把代码类扣分写成编译错误或代码缺陷。"
+        )
     return "\n".join(lines)
 
 
@@ -797,3 +818,6 @@ _GRADE_BY_LETTER: dict[str, MeaningGradeEnum] = {
 }
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+
+# 历史别名：_build_report_comment_prompt 曾用 _score_text 引用分数格式化。
+_score_text = _format_score_number

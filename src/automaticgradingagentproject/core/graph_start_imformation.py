@@ -75,6 +75,7 @@ def get_basic(db: Session, topic_id: int):
             LLMComment.document_id,
             LLMComment.code_id,
             LLMComment.topic_id,
+            Code.is_placeholder,
         )
         # 关联的作业仍然存在，避免已删除作业的孤儿记录进入批改队列。
         .join(Document, LLMComment.document_id == Document.id)
@@ -96,6 +97,7 @@ def get_basic(db: Session, topic_id: int):
               "doc_id":basic[3],
               "code_id":basic[4],
               "topic_id":basic[5],
+              "is_placeholder": bool(basic[6]) if basic[6] is not None else False,
         })
 
     return basics

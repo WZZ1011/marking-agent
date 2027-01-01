@@ -312,12 +312,19 @@ deducted_points = 2 * 2 = 4
 
 #### 目标事实
 
-语义分析成功时输出：
+语义分析成功时输出（`evidence` 为通过校验的证据列表，A 档为空）：
 
 ```json
 {
   "status": "evaluated",
-  "grade": "meaning_a"
+  "grade": "meaning_a",
+  "evidence": [
+    {
+      "chapter": "调试与测试",
+      "quote": "报告原文连续片段",
+      "issue": "该片段与哪一部分矛盾"
+    }
+  ]
 }
 ```
 
@@ -329,6 +336,15 @@ deducted_points = 2 * 2 = 4
   "error_message": "具体原因"
 }
 ```
+
+#### 证据契约
+
+模型必须输出严格 JSON（`grade` + `evidence`），由 `core/llm_invoke.parse_meaning_result` 解析并逐条硬校验：
+
+- `chapter` / `quote` / `issue` 必须都是非空字符串，缺一即丢弃该条；
+- `chapter` 必须能规范化并命中报告 `contents` 中真实存在的章节（`chapter_none_*` 占位章节不算），命中后存规范章节名；
+- `quote` 必须是该章节原文的连续片段（忽略空白差异），用于防止模型编造原文；
+- 未通过校验的条目直接丢弃，不影响其余条目。
 
 #### 目标等级
 
@@ -357,7 +373,11 @@ deducted_points = 2 * 2 = 4
 
 新代码不得继续产生旧 payload；旧兼容只用于读取尚未迁移的测试或运行中数据。
 
-无章节内容、LLM 调用失败、返回结果无法识别时均为 `skipped`，不扣学生分。
+无章节内容、LLM 调用失败、输出无法解析出 JSON 或无法识别档位时均为 `skipped`，不扣学生分。
+
+B/C 档拿不到任何通过校验的证据时降为 A 档（`status` 仍为 `evaluated`、`evidence` 为空），不允许无证据扣学生分。
+
+证据随 `meaning_validation_return` 进入 state，由 `score_report` 透传到 `entries[].details.evidence`，再由评语提示词渲染为「证据：章节：「原文片段」——问题说明」行；评分适配层只透传，不做二次校验。
 
 ### 5.7 `REPORT_CODE_MATCH`
 

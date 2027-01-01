@@ -13,6 +13,7 @@ from automaticgradingagentproject.core.graph_start_imformation import get_basic
 from automaticgradingagentproject.core.llm_invoke import (
     llm_meaning_analysis,
     parse_meaning_grade,
+    parse_meaning_result,
 )
 from automaticgradingagentproject.core.score import score_
 from automaticgradingagentproject.models.marking import (
@@ -673,6 +674,100 @@ def test_parse_meaning_grade_rejects_invalid(text):
     assert parse_meaning_grade(text) is None
 
 
+MEANING_CONTENTS = {
+    "4 调试与测试": "调试与测试\n本程序实现了快速排序与堆排序，测试全部通过。",
+    "总结": "总结\n本程序实现了快速排序与堆排序。",
+}
+
+MEANING_EVIDENCE_JSON = (
+    '{"grade": "B", "evidence": [{"chapter": "4 调试与测试", '
+    '"quote": "测试全部通过", "issue": "与代码静态检查反馈矛盾"}]}'
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        MEANING_EVIDENCE_JSON,
+        f"```json\n{MEANING_EVIDENCE_JSON}\n```",
+        f"以下是结果：\n{MEANING_EVIDENCE_JSON}\n请查收。",
+    ],
+)
+def test_parse_meaning_result_parses_grade_and_evidence(text):
+    result = parse_meaning_result(text, MEANING_CONTENTS)
+
+    assert result["grade"] is MeaningGradeEnum.B
+    assert result["evidence"] == [
+        {
+            "chapter": "调试与测试",
+            "quote": "测试全部通过",
+            "issue": "与代码静态检查反馈矛盾",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        "",
+        "无法判断",
+        '{"grade": "A"',
+        '[{"grade": "A", "evidence": []}]',
+        '{"grade": "AB", "evidence": []}',
+        '{"evidence": []}',
+        123,
+    ],
+)
+def test_parse_meaning_result_rejects_non_json(text):
+    assert parse_meaning_result(text, MEANING_CONTENTS) is None
+
+
+def test_parse_meaning_result_drops_unverifiable_evidence():
+    contents = {
+        "4 调试与测试": "调试与测试\n本程序实现了快速排序与堆排序，测试全部通过。",
+        "chapter_none_5 总结": "none",
+    }
+    text = (
+        '{"grade": "C", "evidence": ['
+        '{"chapter": "调试与测试", "quote": "测试全部通过", "issue": "与功能代码章节矛盾"},'
+        '{"chapter": "调试与测试", "quote": "测试全部失败", "issue": "原文里没有这句话"},'
+        '{"chapter": "性能分析", "quote": "测试全部通过", "issue": "章节不存在"},'
+        '{"chapter": "5 总结", "quote": "none", "issue": "占位章节没有正文"},'
+        '{"chapter": "调试与测试", "quote": "测试全部通过"},'
+        '{"chapter": "调试与测试", "quote": 123, "issue": "字段类型不对"},'
+        '"not-a-dict"'
+        "]}"
+    )
+
+    result = parse_meaning_result(text, contents)
+
+    assert result["grade"] is MeaningGradeEnum.C
+    assert result["evidence"] == [
+        {
+            "chapter": "调试与测试",
+            "quote": "测试全部通过",
+            "issue": "与功能代码章节矛盾",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"grade": "A"}', '{"grade": "A", "evidence": "bad"}'],
+)
+def test_parse_meaning_result_accepts_missing_evidence_field(text):
+    result = parse_meaning_result(text, MEANING_CONTENTS)
+
+    assert result == {"grade": MeaningGradeEnum.A, "evidence": []}
+
+
+def test_parse_meaning_result_without_contents_dict_drops_evidence():
+    result = parse_meaning_result(MEANING_EVIDENCE_JSON, None)
+
+    assert result == {"grade": MeaningGradeEnum.B, "evidence": []}
+
+
 @pytest.mark.asyncio
 async def test_llm_meaning_analysis_without_contents_skips_llm(monkeypatch):
     ainvoke = AsyncMock()
@@ -693,9 +788,13 @@ async def test_llm_meaning_analysis_without_contents_skips_llm(monkeypatch):
 @pytest.mark.parametrize(
     ("content", "grade"),
     [
-        ("a", MeaningGradeEnum.A),
-        ("B档", MeaningGradeEnum.B),
-        ("C", MeaningGradeEnum.C),
+        ('{"grade": "a", "evidence": []}', MeaningGradeEnum.A),
+        (MEANING_EVIDENCE_JSON, MeaningGradeEnum.B),
+        (
+            '{"grade": "C", "evidence": [{"chapter": "调试与测试", '
+            '"quote": "测试全部通过", "issue": "与功能代码章节矛盾"}]}',
+            MeaningGradeEnum.C,
+        ),
     ],
 )
 async def test_llm_meaning_analysis_parses_grade(monkeypatch, content, grade):
@@ -706,13 +805,102 @@ async def test_llm_meaning_analysis_parses_grade(monkeypatch, content, grade):
     )
 
     result = await llm_meaning_analysis(
-        {"contents": {"总结": "这是总结"}}, {}, {}
+        {"contents": MEANING_CONTENTS}, {}, {}
     )
 
     payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
-    assert payload == {"status": "evaluated", "grade": grade.value}
+    assert payload["status"] == "evaluated"
+    assert payload["grade"] == grade.value
     assert "error_message" not in payload
     assert "count" not in payload
+    if grade is MeaningGradeEnum.A:
+        assert payload["evidence"] == []
+    else:
+        assert len(payload["evidence"]) == 1
+        assert payload["evidence"][0]["chapter"] == "调试与测试"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grade_letter", ["B", "C"])
+async def test_llm_meaning_analysis_downgrades_to_a_without_valid_evidence(
+    monkeypatch, grade_letter
+):
+    content = (
+        '{"grade": "%s", "evidence": [{"chapter": "调试与测试", '
+        '"quote": "报告里没有这句话", "issue": "与代码静态检查反馈矛盾"}]}'
+    ) % grade_letter
+    monkeypatch.setattr(
+        llm_invoke_module,
+        "llm",
+        MagicMock(ainvoke=AsyncMock(return_value=MagicMock(content=content))),
+    )
+
+    result = await llm_meaning_analysis(
+        {"contents": MEANING_CONTENTS}, {}, {}
+    )
+
+    payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
+    assert payload == {
+        "status": "evaluated",
+        "grade": MeaningGradeEnum.A.value,
+        "evidence": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_llm_meaning_analysis_keeps_grade_with_partial_evidence(
+    monkeypatch,
+):
+    content = (
+        '{"grade": "B", "evidence": ['
+        '{"chapter": "调试与测试", "quote": "测试全部通过", '
+        '"issue": "与代码静态检查反馈矛盾"},'
+        '{"chapter": "调试与测试", "quote": "报告里没有这句话", '
+        '"issue": "编造的原文"}]}'
+    )
+    monkeypatch.setattr(
+        llm_invoke_module,
+        "llm",
+        MagicMock(ainvoke=AsyncMock(return_value=MagicMock(content=content))),
+    )
+
+    result = await llm_meaning_analysis(
+        {"contents": MEANING_CONTENTS}, {}, {}
+    )
+
+    payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
+    assert payload["grade"] == MeaningGradeEnum.B.value
+    assert payload["evidence"] == [
+        {
+            "chapter": "调试与测试",
+            "quote": "测试全部通过",
+            "issue": "与代码静态检查反馈矛盾",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_llm_meaning_analysis_grade_a_needs_no_evidence(monkeypatch):
+    monkeypatch.setattr(
+        llm_invoke_module,
+        "llm",
+        MagicMock(
+            ainvoke=AsyncMock(
+                return_value=MagicMock(content='{"grade": "A", "evidence": []}')
+            )
+        ),
+    )
+
+    result = await llm_meaning_analysis(
+        {"contents": MEANING_CONTENTS}, {}, {}
+    )
+
+    payload = result[RuleTypeEnum.MEANING_ANALYSIS.value]
+    assert payload == {
+        "status": "evaluated",
+        "grade": MeaningGradeEnum.A.value,
+        "evidence": [],
+    }
 
 
 @pytest.mark.asyncio

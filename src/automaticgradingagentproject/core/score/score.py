@@ -476,6 +476,9 @@ def score_report(
                     if decision.grade else None
                 )
                 grade_note = grade_info[2] if grade_info else "语义档位无法识别"
+                # 证据已在 LLM 边界完成章节与原文校验，这里只透传给评语使用。
+                raw_evidence = value.get("evidence")
+                evidence = raw_evidence if isinstance(raw_evidence, list) else []
                 if decision.skipped:
                     record(
                         RuleTypeEnum.MEANING_ANALYSIS, value, 0,
@@ -500,6 +503,7 @@ def score_report(
                               "label": f"{grade_info[0]} 档"}]
                             if grade_info else []
                         ),
+                        details={"evidence": evidence},
                         grade=grade_info[0] if grade_info else None,
                         legacy_count=decision.legacy_count,
                     )

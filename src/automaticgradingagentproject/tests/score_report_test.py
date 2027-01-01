@@ -790,3 +790,97 @@ async def test_llm_comment_node_without_report_passes_none(monkeypatch):
 
     assert result["llm_comment"] == "测试评语"
     assert captured["args"][5] is None
+
+
+MEANING_EVIDENCE = [
+    {
+        "chapter": "调试与测试",
+        "quote": "测试全部通过",
+        "issue": "与功能代码章节未实现该功能矛盾",
+    }
+]
+
+
+def test_score_report_carries_meaning_evidence():
+    meaning = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+            "evidence": MEANING_EVIDENCE,
+        }
+    }
+    plain = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+        }
+    }
+    weights = {RuleTypeEnum.MEANING_ANALYSIS: 20}
+
+    report = score_report(weights, 100, {}, {}, {}, meaning)
+    baseline = score_report(weights, 100, {}, {}, {}, plain)
+
+    entry = entries_by_rule(report)["meaning_analysis"]
+    baseline_entry = entries_by_rule(baseline)["meaning_analysis"]
+
+    assert entry["details"]["evidence"] == MEANING_EVIDENCE
+    # 证据只透传给评语，不改变评分口径。
+    assert entry["grade"] == baseline_entry["grade"] == "B"
+    assert entry["de_level"] == baseline_entry["de_level"] == 1
+    assert entry["deducted_points"] == baseline_entry["deducted_points"]
+    assert report["final_score"] == baseline["final_score"]
+
+
+def test_score_report_meaning_without_evidence_key():
+    meaning = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+        }
+    }
+
+    report = score_report(
+        {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {}, meaning
+    )
+
+    entry = entries_by_rule(report)["meaning_analysis"]
+    assert entry["details"]["evidence"] == []
+    assert entry["de_level"] == 1
+
+
+def test_build_comment_prompt_renders_meaning_evidence():
+    meaning = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+            "evidence": MEANING_EVIDENCE,
+        }
+    }
+    report = score_report(
+        {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {}, meaning
+    )
+
+    prompt = build_comment_prompt({}, {}, {}, meaning, report["final_score"], report)
+
+    assert (
+        "   证据：调试与测试：「测试全部通过」——与功能代码章节未实现该功能矛盾"
+        in prompt
+    )
+    assert "必须引用【证据】行给出的章节名与原文片段" in prompt
+    assert "不得只写“章节之间存在逻辑不自洽”" in prompt
+
+
+def test_build_comment_prompt_omits_evidence_lines_when_absent():
+    meaning = {
+        RuleTypeEnum.MEANING_ANALYSIS.value: {
+            "status": "evaluated",
+            "grade": MeaningGradeEnum.B.value,
+        }
+    }
+    report = score_report(
+        {RuleTypeEnum.MEANING_ANALYSIS: 20}, 100, {}, {}, {}, meaning
+    )
+
+    prompt = build_comment_prompt({}, {}, {}, meaning, report["final_score"], report)
+
+    assert "证据：" not in prompt

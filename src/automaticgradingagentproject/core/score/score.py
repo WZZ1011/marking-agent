@@ -250,6 +250,7 @@ def score_report(
     meaning_validation_return: dict,
     *,
     guaranteed_score: int = 0,
+    is_placeholder: bool = False,
 ) -> dict:
     """按与 ``score_`` 完全相同的顺序计算分数，并旁路记录逐项扣分。
 
@@ -262,6 +263,10 @@ def score_report(
 
     只要总分高于保底分，各规则就只在 ``total_score - effective_guaranteed``
     的范围内分摊扣分；总分不高于保底分时，保底不生效。
+
+    ``is_placeholder`` 为 True 时，代码类规则（AST / 编译 / 运行）直接按
+    满额扣分，note 写"未提交源码"，而不是伪装成编译错误或基础设施异常。
+    文档类与语义类仍按正常 payload 批阅。
     """
     effective_guaranteed = _effective_guaranteed(guaranteed_score, total_score)
     deductible_score = total_score - effective_guaranteed
@@ -313,6 +318,22 @@ def score_report(
         entry["deducted_points"] = deduction - before
         entry["deducted_points_text"] = _format_points(entry["deducted_points"])
 
+    # 占位源码：代码类规则直接按满额扣分，不依赖 payload 里的 error_message。
+    # 文档类（FORMAT_ERROR / CHAPTER_MISSING）与语义类（MEANING_ANALYSIS）
+    # 仍按正常 payload 批阅。
+    if is_placeholder:
+        for rule in (
+            RuleTypeEnum.AST_ERROR,
+            RuleTypeEnum.RUNNING_NO_RESULT,
+            RuleTypeEnum.RUNNING_RESULT_ERROR,
+        ):
+            entry = entry_for(rule)
+            record(
+                rule, {}, entry["max_level"],
+                status="deducted",
+                note="未提交源码",
+            )
+
     # 与 score_ 相同的遍历顺序：word -> ast -> sandbox -> meaning。
     if isinstance(word_parsing_return, dict):
         for key, value in word_parsing_return.items():
@@ -348,6 +369,9 @@ def score_report(
                 )
     if isinstance(ast_validation_return, dict):
         for key, value in ast_validation_return.items():
+            # 占位源码的 AST_ERROR 已在前面按满额扣分，跳过正常遍历避免覆盖。
+            if is_placeholder and key == RuleTypeEnum.AST_ERROR:
+                continue
             if key == RuleTypeEnum.AST_ERROR and isinstance(value, dict):
                 decision = decide_level(RuleTypeEnum.AST_ERROR, value)
                 record(
@@ -368,6 +392,12 @@ def score_report(
         # 字段缺失或非 False 时保持旧口径，按 count 正常计分。
         for key, value in sandbox_validation_return.items():
             if not isinstance(value, dict):
+                continue
+            # 占位源码的代码类规则已在前面按满额扣分，跳过正常遍历避免覆盖。
+            if is_placeholder and key in (
+                RuleTypeEnum.RUNNING_NO_RESULT,
+                RuleTypeEnum.RUNNING_RESULT_ERROR,
+            ):
                 continue
             if key == RuleTypeEnum.RUNNING_NO_RESULT:
                 decision = decide_level(RuleTypeEnum.RUNNING_NO_RESULT, value)
@@ -477,6 +507,9 @@ def score_report(
     # 没有上报的规则补占位条目，避免评语把缺失模块当成满分。
     for rule in SCORING_RULE_TYPES:
         entry = entry_for(rule)
+        # 占位源码时代码类规则已在前面按满额扣分，跳过此处的 skipped 覆盖。
+        if is_placeholder:
+            continue
         if have_testcase is False and rule == RuleTypeEnum.RUNNING_RESULT_ERROR:
             # 没有测试用例时该规则恒不参与评分，也不应出现在评语里。
             entry["status"] = "skipped"
@@ -519,6 +552,7 @@ def score_report(
         "final_score_text": _format_points(final_score),
         "chapters": chapters,
         "entries": ordered_entries,
+        "is_placeholder": is_placeholder,
     }
 
 

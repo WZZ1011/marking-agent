@@ -230,11 +230,16 @@ def _upsert_submission(
     document: SavedUpload,
     source_code: SavedUpload,
     topic_id: int,
+    *,
+    is_placeholder: bool = False,
 ) -> tuple[int, int, bool, list[str]]:
     """在调用方事务内 upsert 该生该专题的作业行与评论行。
 
     返回 (doc_id, code_id, overwritten, 旧文件路径)；不提交事务，
     旧文件由调用方在 commit 成功后删除。
+
+    ``is_placeholder`` 标识本次源码是否为系统生成的空占位：无论新建还是
+    复用旧 code_row，占位标记都跟随本次上传刷新，补交真实源码时置 False。
     """
     canonical_id = student.student_id
     canonical_name = student.name
@@ -307,6 +312,7 @@ def _upsert_submission(
                 content_hash=_sha256(source_code.path),
                 student_id=canonical_id,
                 topic_id=topic_id,
+                is_placeholder=is_placeholder,
             )
             db.add(code_row)
             db.flush()
@@ -317,6 +323,8 @@ def _upsert_submission(
             code_row.content_hash = _sha256(source_code.path)
             code_row.student_id = canonical_id
             code_row.topic_id = topic_id
+            # 占位标记跟随本次上传刷新：补交真实源码时覆盖旧占位标记。
+            code_row.is_placeholder = is_placeholder
 
         doc_id, code_id = doc_row.id, code_row.id
 
@@ -379,7 +387,10 @@ def upload_document_and_code(document: SavedUpload, source_code: SavedUpload,
             db, teacher_id, student_id, student_name, class_name=class_name
         )
         doc_id, code_id, overwritten, old_paths = _upsert_submission(
-            db, student, document, source_code, topic_id
+            db, student, document, source_code, topic_id,
+            # 单个上传一定有真实源码文件；即使内容为 0 字节也算学生真交，
+            # 不是系统生成的占位。
+            is_placeholder=False,
         )
         db.commit()
     except Exception:
@@ -537,6 +548,7 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
         doc_saved = save_bytes(docx.data, docx.original_name)
         saved_paths.append(doc_saved.path)
 
+        is_placeholder = unit.source is None
         if unit.source is not None:
             src_saved = save_bytes(unit.source.data, unit.source.original_name)
         else:
@@ -548,7 +560,8 @@ def _import_unit(db: Session, unit: StudentUnit, topic_id: int,
 
         # 同一学生同一专题重复导入时覆盖原记录，并清空已有批阅结果。
         doc_id, code_id, _overwritten, old_paths = _upsert_submission(
-            db, student, doc_saved, src_saved, topic_id
+            db, student, doc_saved, src_saved, topic_id,
+            is_placeholder=is_placeholder,
         )
         db.commit()
     except Exception:

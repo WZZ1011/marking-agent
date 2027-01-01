@@ -146,13 +146,43 @@ def chapter_review_done(state:State) -> dict:
     return {}
 
 
+def _placeholder_sandbox_report() -> dict:
+    """占位源码的沙箱降级报告：不跑沙箱，评分层据此按"未提交源码"处理。"""
+    return {
+        RuleTypeEnum.RUNNING_NO_RESULT.value: {
+            "status": "skipped",
+            "error_message": "未提交源码",
+            "count": 0,
+        },
+        "have_testcase": False,
+    }
+
+
+def _placeholder_ast_report() -> dict:
+    """占位源码的 AST 降级报告：不解析源码，评分层据此按"未提交源码"处理。"""
+    return {
+        RuleTypeEnum.AST_ERROR.value: {
+            "count": 0,
+            "error_message": "未提交源码",
+        }
+    }
+
+
 def sandbox_running_validation(state:State):
-    code_id=state["basic"]["code_id"]
+    basic = state.get("basic") or {}
+    if basic.get("is_placeholder"):
+        # 占位源码：不跑沙箱，返回 skipped 降级报告，保留 barrier 语义。
+        return {"sandbox_validation_return": _placeholder_sandbox_report()}
+    code_id=basic["code_id"]
     answer=sandbox_runing_validation(code_id,[],[])
     # 并行节点只返回自己更新的 key，避免同一 superstep 写入相同 state key。
     return {"sandbox_validation_return": answer}
 def ast_validation(state:State):
-    code_id=state["basic"]["code_id"]
+    basic = state.get("basic") or {}
+    if basic.get("is_placeholder"):
+        # 占位源码：不解析源码，返回 skipped 降级报告，保留 barrier 语义。
+        return {"ast_validation_return": _placeholder_ast_report()}
+    code_id=basic["code_id"]
     answer=AST_validation(code_id)
     return {"ast_validation_return": answer}
 async def meaning_analysis(state:State):
@@ -163,11 +193,13 @@ async def meaning_analysis(state:State):
     )
     return {"meaning_validation_return": answer}
 def scoring(state:State):
+    basic = state.get("basic") or {}
     report = score_report(
         state["teacher_config"]["weights"], state["teacher_config"]["total_score"],
         state["word_parsing_return"], state["ast_validation_return"],
         state["sandbox_validation_return"], state["meaning_validation_return"],
         guaranteed_score=GUARANTEED_SCORE,
+        is_placeholder=bool(basic.get("is_placeholder")),
     )
     return {"output": {"score": report["final_score"], "report": report}}
 async def llm_comment(state:State):
@@ -219,8 +251,12 @@ graph = builder.compile()
 
 
 
-def _basic_from_comment(row: LLMComment) -> dict:
-    """把 LLMComment 转成图启动所需的 basic 字典。"""
+def _basic_from_comment(row: LLMComment, code: Code | None = None) -> dict:
+    """把 LLMComment 转成图启动所需的 basic 字典。
+
+    ``code`` 由调用方传入（``marking_single`` 已查过 Code），避免二次查询；
+    为 None 时占位标记按 False 处理。
+    """
     return {
         "id": row.id,
         "student_name": row.student_name,
@@ -228,6 +264,7 @@ def _basic_from_comment(row: LLMComment) -> dict:
         "doc_id": row.document_id,
         "code_id": row.code_id,
         "topic_id": row.topic_id,
+        "is_placeholder": bool(code.is_placeholder) if code is not None else False,
     }
 
 
@@ -361,7 +398,7 @@ async def marking_single(db: Session, llm_comment_id: int):
 
     # 配置先校验，避免回滚后才发现权重不合法。
     teacher_config = get_teacher_config(db, row.topic_id)
-    basic = _basic_from_comment(row)
+    basic = _basic_from_comment(row, code)
     repo = LLMCommentDao(db)
     try:
         # 先回滚该生结果；跑图失败时停在待批，可再次重试。

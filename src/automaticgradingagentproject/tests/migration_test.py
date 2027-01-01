@@ -163,3 +163,66 @@ def test_import_issue_migration_downgrade(tmp_path):
     assert "import_issue" not in _tables(con)
     assert "source" not in _columns(con, "student")
     con.close()
+
+
+def test_is_placeholder_migration_backfills_missing_source(tmp_path):
+    """迁移回填：关联过 missing_source 导入问题的 code 行标记为占位。"""
+    db_path = tmp_path / "placeholder.db"
+    cfg = _config(db_path)
+
+    # 升到 f1a2b3c4d5e6 的上一个版本，造历史数据，再升到 head。
+    command.upgrade(cfg, "b1e4d6f8a2c3")
+
+    con = sqlite3.connect(db_path)
+    con.executescript(
+        """
+        INSERT INTO teacher (id, name, password_hash) VALUES (1, '老师', 'hash');
+        INSERT INTO student (id, student_id, name, teacher_id, source)
+            VALUES (1, '2504310001', '张三', 1, 'batch');
+        INSERT INTO student (id, student_id, name, teacher_id, source)
+            VALUES (2, '2504310002', '李四', 1, 'batch');
+        -- topic 表已有 initial migration 的 seed 行，取一个不冲突的 id。
+        INSERT INTO topic (id, name, total_score) VALUES (99, 't1', 100);
+        INSERT INTO document (id, word_doc, file_name, content_hash, student_id, topic_id)
+            VALUES (1, 'd1.docx', 'r.docx', 'h1', '2504310001', 99);
+        INSERT INTO document (id, word_doc, file_name, content_hash, student_id, topic_id)
+            VALUES (2, 'd2.docx', 'r2.docx', 'h2', '2504310002', 99);
+        -- code 行 1：张三关联过 missing_source issue，应回填为占位
+        INSERT INTO source_code (id, source_code, file_name, content_hash, student_id, topic_id)
+            VALUES (1, 'empty.cpp', 'e.cpp', 'ch1', '2504310001', 99);
+        -- code 行 2：李四没有 missing_source issue，应保持 False
+        INSERT INTO source_code (id, source_code, file_name, content_hash, student_id, topic_id)
+            VALUES (2, 'real.cpp', 'r.cpp', 'ch2', '2504310002', 99);
+        INSERT INTO llm_comment (id, student_name, student_id, document_id, code_id, topic_id, comment)
+            VALUES (1, '张三', '2504310001', 1, 1, 99, '');
+        INSERT INTO llm_comment (id, student_name, student_id, document_id, code_id, topic_id, comment)
+            VALUES (2, '李四', '2504310002', 2, 2, 99, '');
+        INSERT INTO import_issue
+            (teacher_id, topic_id, category, reason, student_id, source_name, dedupe_key, message)
+            VALUES (1, 99, 'B', 'missing_source', '2504310001', 'x.zip', '2504310001', '未交源码');
+        """
+    )
+    con.commit()
+    con.close()
+
+    command.upgrade(cfg, "head")
+
+    con = sqlite3.connect(db_path)
+    # 新列存在
+    assert "is_placeholder" in _columns(con, "source_code")
+    # 关联 missing_source 的 code 行回填为占位
+    row1 = con.execute(
+        "select is_placeholder from source_code where id=1"
+    ).fetchone()
+    row2 = con.execute(
+        "select is_placeholder from source_code where id=2"
+    ).fetchone()
+    assert row1[0] == 1
+    assert row2[0] == 0
+    con.close()
+
+    # downgrade 能删列
+    command.downgrade(cfg, "b1e4d6f8a2c3")
+    con = sqlite3.connect(db_path)
+    assert "is_placeholder" not in _columns(con, "source_code")
+    con.close()
